@@ -6,6 +6,15 @@ Installers for every version are on the [Releases](https://github.com/JakeTheRab
 
 ## [Unreleased]
 
+### Added
+
+- **Delete cut parts from the video timeline.** Click a cut (red) part and press Delete, or press Delete with nothing selected to remove them all. The timeline closes up and shows the edited length. Ctrl+Z brings them back; dragging a part's edge outwards does too.
+
+### Fixed
+
+- Pasting after trimming a recording and pressing Save sent the whole recording, because stopping a recording had put it on the clipboard. Save now replaces it with the edited video, and Copy takes it off the clipboard while the edited one renders.
+- Splitting or trimming a part reset its speed to 1×.
+
 ## [2.0.21] - 2026-11-23
 
 ### Fixed

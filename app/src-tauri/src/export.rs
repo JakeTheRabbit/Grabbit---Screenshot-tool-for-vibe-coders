@@ -151,6 +151,19 @@ pub fn copy_file(p: &Path) -> Result<()> {
     ClipboardContext::new().and_then(|c| c.set_files(vec![p.to_string_lossy().into_owned()])).map_err(|e| anyhow::anyhow!("clipboard: {e}"))
 }
 
+/// True when the clipboard holds the recording `name` itself or an edited copy of it (not a chat-sized one or a GIF).
+pub fn clipboard_holds(name: &str) -> bool {
+    let files = ClipboardContext::new().and_then(|c| c.get_files()).unwrap_or_default();
+    files.len() == 1 && is_version_of(Path::new(&files[0]), name)
+}
+
+fn is_version_of(file: &Path, name: &str) -> bool {
+    let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+    file.extension().is_some_and(|e| e == "mp4") && stem.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with(" edited"))
+}
+
+pub fn clear_clipboard() { let _ = ClipboardContext::new().and_then(|c| c.clear()); }
+
 /// Everything that goes on the clipboard in one go. Windows gets one clipboard session for all formats (clipboard-rs
 /// closes the clipboard after an image, which silently drops the formats after it).
 pub struct Clip<'a> { pub image: Option<&'a RgbaImage>, pub png: Option<&'a [u8]>, pub files: &'a [String], pub text: Option<&'a str>, pub html: Option<&'a str> }
@@ -210,4 +223,16 @@ fn cf_html(fragment: &str) -> String {
     let end_frag = start_frag + fragment.len();
     let end_html = end_frag + post.len();
     format!("Version:0.9\r\nStartHTML:{start_html:010}\r\nEndHTML:{end_html:010}\r\nStartFragment:{start_frag:010}\r\nEndFragment:{end_frag:010}\r\n{pre}{fragment}{post}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_versions_of_a_recording() {
+        let of = |f: &str| is_version_of(Path::new(f), "Grabbit 04.53");
+        assert!(of("a/Grabbit 04.53.mp4") && of("b/Grabbit 04.53 edited.mp4") && of("b/Grabbit 04.53 edited (2).mp4"));
+        assert!(!of("a/Grabbit 04.53 chat.mp4") && !of("a/Grabbit 04.53.gif") && !of("a/Grabbit 04.54.mp4"));
+    }
 }

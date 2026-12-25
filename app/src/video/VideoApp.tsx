@@ -65,9 +65,36 @@ function Drop({ label, primary, disabled, onMain, items }: { label: string; prim
     </span>
   );
 }
+/** What lies between the kept parts. */
+const gapsOf = (k: Seg[], dur: number) => {
+  const out: Seg[] = [];
+  let at = 0;
+  for (const g of k) { if (g.s - at > 0.001) out.push({ s: at, e: g.s }); at = g.e; }
+  if (dur - at > 0.001) out.push({ s: at, e: dur });
+  return out;
+};
+/** The cut stretches deleted from the timeline: `closed` where it isn't kept. */
+const hiddenOf = (k: Seg[], closed: Seg[], dur: number) =>
+  gapsOf(k, dur).flatMap((g) => closed.map((c) => ({ s: Math.max(g.s, c.s), e: Math.min(g.e, c.e) }))).filter((g) => g.e - g.s > 0.001);
+/** Joins touching ranges and sorts them. */
+const union = (r: Seg[]) => {
+  const out: Seg[] = [];
+  for (const g of [...r].sort((a, b) => a.s - b.s)) {
+    const last = out[out.length - 1];
+    if (last && g.s <= last.e + 0.001) last.e = Math.max(last.e, g.e); else out.push({ s: g.s, e: g.e });
+  }
+  return out;
+};
+/** Recording time to timeline time (deleted stretches take no room), and back. */
+const toView = (t: number, hidden: Seg[]) => hidden.reduce((v, h) => v - Math.max(0, Math.min(t, h.e) - h.s), t);
+const fromView = (v: number, hidden: Seg[], dur: number) => {
+  for (const h of hidden) { if (v < h.s || h.e > dur - 0.001) return Math.min(v, h.s); v += h.e - h.s; }
+  return Math.min(v, dur);
+};
+type Edit = { keep: Seg[]; closed: Seg[] };
 const total = (k: Seg[]) => k.reduce((a, g) => a + g.e - g.s, 0);
 const clip = (k: Seg[], a: number, b: number) =>
-  k.map((g) => ({ s: Math.max(g.s, a), e: Math.min(g.e, b) })).filter((g) => g.e - g.s >= MIN);
+  k.map((g) => ({ ...g, s: Math.max(g.s, a), e: Math.min(g.e, b) })).filter((g) => g.e - g.s >= MIN);
 
 function once(el: HTMLElement, ev: string) {
   return new Promise<void>((r) => el.addEventListener(ev, () => r(), { once: true }));
@@ -97,7 +124,9 @@ async function makeThumbs(url: string, dur: number, n: number, got: (i: number, 
 export function VideoApp() {
   const [meta, setMeta] = useState<Meta | null>(null);
   const [keep, setKeepState] = useState<Seg[]>([]);
+  const [closed, setClosedState] = useState<Seg[]>([]);   // cut stretches deleted from the timeline
   const [sel, setSel] = useState<number | null>(null);
+  const [selGap, setSelGap] = useState<number | null>(null);   // a cut stretch, by its start
   const [t, setT] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [pps, setPps] = useState(100); // pixels per second
@@ -129,21 +158,40 @@ export function VideoApp() {
   const scroller = useRef<HTMLDivElement>(null);
   const track = useRef<HTMLDivElement>(null);
   const keepRef = useRef(keep);
-  const past = useRef<Seg[][]>([]);
-  const future = useRef<Seg[][]>([]);
+  const closedRef = useRef(closed);
+  const past = useRef<Edit[]>([]);
+  const future = useRef<Edit[]>([]);
+  const drag = useRef<{ mode: "scrub" | "edge" | "note"; i: number; side: "s" | "e" | "move"; before: Seg[]; moved: boolean; x: number; wasPlaying: boolean; note?: Timed } | null>(null);
+  const [dragging, setDragging] = useState(false);   // the timeline's scale holds still while an edge is dragged
   const lastAction = useRef<Action>("copy");
   keepRef.current = keep;
+  closedRef.current = closed;
   const dur = meta?.duration ?? 0;
+  const hidden = useMemo(() => hiddenOf(keep, closed, dur), [keep, closed, dur]);
+  const shown = toView(dur, hidden);   // length of the timeline
+  const X = (at: number) => toView(at, hidden) * pps;
 
   const setKeep = (k: Seg[]) => { keepRef.current = k; setKeepState(k); };
-  const commit = useCallback((next: Seg[], before = keepRef.current) => {
-    if (key(next) === key(before)) return;
-    past.current.push(before);
+  const setClosed = (c: Seg[]) => { closedRef.current = c; setClosedState(c); };
+  const commit = useCallback((next: Seg[], before = keepRef.current, close = closedRef.current) => {
+    if (key(next) === key(before) && close === closedRef.current) return;
+    past.current.push({ keep: before, closed: closedRef.current });
     future.current = [];
     setKeep(next);
+    setClosed(close);
+    setSelGap(null);
   }, []);
-  const undo = () => { const p = past.current.pop(); if (p) { future.current.push(keepRef.current); setKeep(p); setSel(null); } };
-  const redo = () => { const f = future.current.pop(); if (f) { past.current.push(keepRef.current); setKeep(f); setSel(null); } };
+  const step = (from: Edit[], to: Edit[]) => {
+    const p = from.pop();
+    if (!p) return;
+    to.push({ keep: keepRef.current, closed: closedRef.current });
+    setKeep(p.keep);
+    setClosed(p.closed);
+    setSel(null);
+    setSelGap(null);
+  };
+  const undo = () => step(past.current, future.current);
+  const redo = () => step(future.current, past.current);
 
   // ---- host ----
   useEffect(() => {
@@ -153,6 +201,7 @@ export function VideoApp() {
         setMeta(m);
         const all = [{ s: 0, e: m.duration }];
         setKeep(all);
+        setClosed([]);
         setSaved(key(all));
         document.title = `Grabbit — ${m.name}`;
       } else if (m.type === "progress") setBusy({ label: m.label, value: m.value });
@@ -230,22 +279,22 @@ export function VideoApp() {
   // ---- zoom: fit the whole video unless the user zoomed ----
   useLayoutEffect(() => {
     if (!meta || !fit || !scroller.current) return;
-    const fitNow = () => setPps(Math.max(1, (scroller.current!.clientWidth - 40) / meta.duration)); // 32 padding + the trim handles' overhang
+    const fitNow = () => { if (!drag.current) setPps(Math.max(1, (scroller.current!.clientWidth - 40) / shown)); }; // 32 padding + the trim handles' overhang
     fitNow();
     const ro = new ResizeObserver(fitNow);
     ro.observe(scroller.current);
     return () => ro.disconnect();
-  }, [meta, fit]);
+  }, [meta, fit, shown, dragging]);
 
   const zoom = (f: number, around = video.current?.currentTime ?? 0) => {
     const sc = scroller.current;
     if (!sc || !meta) return;
-    const fitPps = (sc.clientWidth - 32) / meta.duration;
+    const fitPps = (sc.clientWidth - 32) / shown;
     const next = Math.min(400, Math.max(fitPps, pps * f));
     setFit(next <= fitPps * 1.001);
-    const screenX = around * pps - sc.scrollLeft;
+    const at = toView(around, hidden), screenX = at * pps - sc.scrollLeft;
     setPps(next);
-    requestAnimationFrame(() => { sc.scrollLeft = around * next - screenX; });
+    requestAnimationFrame(() => { sc.scrollLeft = at * next - screenX; });
   };
 
   // ---- playback: hop over cut parts, stop at the end of the last kept part ----
@@ -277,11 +326,19 @@ export function VideoApp() {
   useEffect(() => {
     const sc = scroller.current;
     if (!sc || !playing) return;
-    const x = t * pps;
+    const x = X(t);
     if (x < sc.scrollLeft || x > sc.scrollLeft + sc.clientWidth - 40) sc.scrollLeft = x - 40;
-  }, [t, pps, playing]);
+  }, [t, pps, playing, hidden]);
 
-  const seek = (to: number) => { const v = video.current; if (v) v.currentTime = Math.min(Math.max(0, to), dur); };
+  const seek = (to: number) => {
+    const v = video.current;
+    if (!v) return;
+    to = Math.min(Math.max(0, to), dur);
+    // Never into a deleted stretch: step over it, in the direction of travel.
+    const h = hiddenOf(keepRef.current, closedRef.current, dur).find((g) => to > g.s - (g.s === 0 ? 1 : 0) && to < g.e);
+    if (h) to = (to < v.currentTime && h.s > 0) || h.e > dur - 0.001 ? h.s : h.e;
+    v.currentTime = to;
+  };
   const togglePlay = () => {
     const v = video.current;
     if (!v) return;
@@ -296,19 +353,31 @@ export function VideoApp() {
   const split = () => {
     const k = keepRef.current, i = segAt(t);
     if (i < 0 || t - k[i].s < MIN || k[i].e - t < MIN) { setNote("Move the playhead inside a part to split it"); return; }
-    commit([...k.slice(0, i), { s: k[i].s, e: t }, { s: t, e: k[i].e }, ...k.slice(i + 1)]);
+    commit([...k.slice(0, i), { ...k[i], e: t }, { ...k[i], s: t }, ...k.slice(i + 1)]);
     setSel(i + 1);
   };
+  const gaps = gapsOf(keep, dur);
+  const cutShown = gaps.filter((g) => toView(g.e, hidden) - toView(g.s, hidden) > 0.001);   // still on the timeline, in red
+  /** Deletes cut stretches from the timeline, so what's left closes up. */
+  const close = (cuts: Seg[]) => {
+    commit(keepRef.current, keepRef.current, union([...closedRef.current, ...cuts]));
+    const v = video.current;
+    if (v) seek(v.currentTime);
+    setNote("Cut part deleted. Ctrl+Z brings it back.");
+  };
+  /** Delete: the selected cut stretch, else the selected part, else every cut stretch still showing. */
   const remove = () => {
-    const k = keepRef.current, i = sel ?? segAt(t);
-    if (i < 0) return;
-    if (k.length === 1) { setNote("That's all that's left — trim its ends instead"); return; }
+    const k = keepRef.current, gap = cutShown.find((g) => g.s === selGap);
+    if (gap) { close([gap]); return; }
+    if (sel !== null && k.length > 1) { commit(k.filter((_, j) => j !== sel)); setSel(null); return; }
+    if (cutShown.length) { close(cutShown); return; }
+    const i = segAt(t);
+    if (k.length === 1 || i < 0) { setNote("That's all that's left — trim its ends instead"); return; }
     commit(k.filter((_, j) => j !== i));
-    setSel(null);
   };
   const trimBefore = () => { const n = clip(keepRef.current, t, dur); if (n.length) commit(n); };
   const trimAfter = () => { const n = clip(keepRef.current, 0, t); if (n.length) commit(n); };
-  const reset = () => { commit([{ s: 0, e: dur }]); setSel(null); };
+  const reset = () => { commit([{ s: 0, e: dur }], keepRef.current, []); setSel(null); };
   const setSpeed = (v: number) => {
     if (sel === null) { setNote("Click a part first (split with S), then pick its speed"); return; }
     commit(keepRef.current.map((g, i) => (i === sel ? { ...g, v } : g)));
@@ -367,10 +436,9 @@ export function VideoApp() {
   exportRef.current = exportAs;
 
   // ---- pointer: scrub anywhere, drag a part's edge to trim it ----
-  const drag = useRef<{ mode: "scrub" | "edge" | "note"; i: number; side: "s" | "e" | "move"; before: Seg[]; moved: boolean; x: number; wasPlaying: boolean; note?: Timed } | null>(null);
   const timeAt = (clientX: number) => {
     const r = track.current!.getBoundingClientRect();
-    return Math.min(dur, Math.max(0, (clientX - r.left) / pps));
+    return fromView(Math.max(0, (clientX - r.left) / pps), hidden, dur);
   };
   const onDown = (e: React.PointerEvent) => {
     if (!meta || e.button !== 0) return;
@@ -388,7 +456,9 @@ export function VideoApp() {
     if (el.dataset.edge) {
       const i = Number(el.dataset.i);
       drag.current = { mode: "edge", i, side: el.dataset.edge as "s" | "e", before: keepRef.current, moved: false, x: e.clientX, wasPlaying };
+      setDragging(true);
       setSel(i);
+      setSelGap(null);
       return;
     }
     drag.current = { mode: "scrub", i: -1, side: "s", before: keepRef.current, moved: false, x: e.clientX, wasPlaying };
@@ -398,8 +468,7 @@ export function VideoApp() {
     const d = drag.current;
     if (!d) return;
     if (Math.abs(e.clientX - d.x) > 3) d.moved = true;
-    const at = timeAt(e.clientX);
-    if (d.mode === "scrub") { seek(at); return; }
+    if (d.mode === "scrub") { seek(timeAt(e.clientX)); return; }
     if (d.mode === "note" && d.note) {
       const n = d.note, dt = (e.clientX - d.x) / pps;
       let from = n.from, to = n.to;
@@ -410,7 +479,8 @@ export function VideoApp() {
       seek(d.side === "e" ? to - 0.001 : from);
       return;
     }
-    const k = [...d.before], g = { ...k[d.i] };
+    // By how far the pointer moved, not where it is: pulling an edge out reopens a deleted stretch, which shifts the rest.
+    const k = [...d.before], g = { ...k[d.i] }, at = g[d.side as "s" | "e"] + (e.clientX - d.x) / pps;
     if (d.side === "s") g.s = Math.min(Math.max(at, d.i > 0 ? k[d.i - 1].e : 0), g.e - MIN);
     else g.e = Math.max(Math.min(at, d.i < k.length - 1 ? k[d.i + 1].s : dur), g.s + MIN);
     k[d.i] = g;
@@ -420,10 +490,15 @@ export function VideoApp() {
   const onUp = (e: React.PointerEvent) => {
     const d = drag.current;
     drag.current = null;
+    setDragging(false);
     if (!d) return;
     if (d.mode === "note") { setDrawVersion((v) => v + 1); return; }
     if (d.mode === "edge") commit(keepRef.current, d.before);
-    else if (!d.moved) { const i = segAt(timeAt(e.clientX)); setSel(i >= 0 ? i : null); }
+    else if (!d.moved) {
+      const at = timeAt(e.clientX), i = segAt(at);
+      setSel(i >= 0 ? i : null);
+      setSelGap(i >= 0 ? null : cutShown.find((g) => at >= g.s && at <= g.e)?.s ?? null);
+    }
     if (d.wasPlaying && d.mode === "scrub") video.current?.play();
   };
   const onWheel = (e: React.WheelEvent) => {
@@ -454,7 +529,7 @@ export function VideoApp() {
       else if (k === "+" || k === "=") zoom(1.5);
       else if (k === "-") zoom(1 / 1.5);
       else if (k === "0") setFit(true);
-      else if (k === "escape") setSel(null);
+      else if (k === "escape") { setSel(null); setSelGap(null); }
       else if (k === "d") setDrawing(true);
       else return;
       e.preventDefault();
@@ -466,15 +541,13 @@ export function VideoApp() {
   if (!meta) return <div className="loading">Loading video…</div>;
 
   // ---- layout numbers ----
-  const width = Math.max(1, dur * pps);
+  const width = Math.max(1, shown * pps);
   const steps = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600];
   const tick = steps.find((s) => s * pps >= 80) ?? 3600;
   const ticks: number[] = [];
-  for (let x = 0; x <= dur + 1e-6; x += tick) ticks.push(x);
-  const gaps: Seg[] = [];
-  let at = 0;
-  for (const g of keep) { if (g.s - at > 0.001) gaps.push({ s: at, e: g.s }); at = g.e; }
-  if (dur - at > 0.001) gaps.push({ s: at, e: dur });
+  for (let x = 0; x <= shown + 1e-6; x += tick) ticks.push(x);
+  const visible = gapsOf(hidden, dur);   // the stretches of the recording that are on the timeline
+  const place = (g: Seg) => ({ left: X(g.s), width: X(g.e) - X(g.s) });
   const tw = dur / thumbCount;
   // Drawing bars stack in rows so overlapping spans stay readable.
   const rows: number[] = [];
@@ -541,7 +614,7 @@ export function VideoApp() {
           {!playing && !drawing && <div className="bigplay"><Icon name="play" /></div>}
         </main>
         <div className="transport">
-          <span className="tc" title="Playhead (hours:minutes:seconds:frames)">{tc(t, meta.fps)}</span>
+          <span className="tc" title="Playhead (hours:minutes:seconds:frames)">{tc(toView(t, hidden), meta.fps)}</span>
           <span className="grow" />
           <Tool icon="skipBack" tip={"Go to start (Home)\nJump to the first kept frame"} onClick={() => seek(keep[0].s)} />
           <Tool icon="frameBack" tip={"Back one frame (←)\nShift+← goes back one second"} onClick={() => seek(t - 1 / meta.fps)} />
@@ -549,7 +622,7 @@ export function VideoApp() {
           <Tool icon="frameFwd" tip={"Forward one frame (→)\nShift+→ goes forward one second"} onClick={() => seek(t + 1 / meta.fps)} />
           <Tool icon="skipFwd" tip={"Go to end (End)\nJump to the last kept frame"} onClick={() => seek(keep[keep.length - 1].e)} />
           <span className="grow" />
-          <span className="tc dur" title="Length of the recording">{tc(dur, meta.fps)}</span>
+          <span className="tc dur" title="Length of the timeline">{tc(shown, meta.fps)}</span>
         </div>
       </section>
 
@@ -560,7 +633,7 @@ export function VideoApp() {
         </div>
         <div className="controls">
           <Tool icon="scissors" tip={"Split (S)\nSplit the part under the playhead in two"} onClick={split} />
-          <Tool icon="trash" tip={"Cut part (Delete)\nCut the selected part out of the video"} onClick={remove} disabled={keep.length < 2} />
+          <Tool icon="trash" tip={"Delete (Delete)\nDelete the selected part. With nothing selected, deletes the cut (red) parts and closes the gaps"} onClick={remove} disabled={keep.length < 2 && !cutShown.length} />
           <Tool icon="trimStart" tip={"Trim start (I)\nCut everything before the playhead"} onClick={trimBefore} />
           <Tool icon="trimEnd" tip={"Trim end (O)\nCut everything after the playhead"} onClick={trimAfter} />
           <span className="sep" />
@@ -608,13 +681,13 @@ export function VideoApp() {
                 {ticks.map((x) => <span key={x} style={{ left: x * pps }}>{fmt(x, tick < 1)}</span>)}
               </div>
               <div className="strip">
-                {Array.from({ length: thumbCount }, (_, i) => (
-                  <div key={i} className="thumb" style={{ left: i * tw * pps, width: tw * pps + 0.5 }}
+                {Array.from({ length: thumbCount }, (_, i) => X((i + 1) * tw) - X(i * tw) > 0.01 && (
+                  <div key={i} className="thumb" style={{ left: X(i * tw), width: X((i + 1) * tw) - X(i * tw) + 0.5 }}
                     ref={(el) => { const c = thumbs[i]; if (el && c && el.firstChild !== c) el.replaceChildren(c); }} />
                 ))}
-                {gaps.map((g, i) => <div key={`g${i}`} className="gap" style={{ left: g.s * pps, width: (g.e - g.s) * pps }} />)}
+                {cutShown.map((g) => <div key={`g${g.s}`} className={"gap" + (selGap === g.s ? " sel" : "")} style={place(g)} />)}
                 {keep.map((g, i) => (
-                  <div key={`k${i}`} className={"seg" + (sel === i ? " sel" : "")} style={{ left: g.s * pps, width: (g.e - g.s) * pps }}>
+                  <div key={`k${i}`} className={"seg" + (sel === i ? " sel" : "")} style={place(g)}>
                     <span className="clipname">{meta.name}</span>
                     {(g.v ?? 1) !== 1 && <span className="speedtag">{g.v}×</span>}
                     <div className="edge l" data-edge="s" data-i={i} title="Drag to trim" />
@@ -624,21 +697,23 @@ export function VideoApp() {
               </div>
               {meta.hasAudio && (
                 <div className="alane" style={{ top: A1 }}>
-                  {keep.map((g, i) => <div key={i} className={"aclip" + (sel === i ? " sel" : "")} style={{ left: g.s * pps, width: (g.e - g.s) * pps }} />)}
-                  {wave && <svg viewBox={`0 0 ${wave.split("|")[1]} 1`} preserveAspectRatio="none"><path d={wave.split("|")[0]} /></svg>}
-                  {gaps.map((g, i) => <div key={`g${i}`} className="gap" style={{ left: g.s * pps, width: (g.e - g.s) * pps }} />)}
+                  {keep.map((g, i) => <div key={i} className={"aclip" + (sel === i ? " sel" : "")} style={place(g)} />)}
+                  {wave && visible.map((g) => (
+                    <svg key={g.s} viewBox={`${(g.s / dur) * +wave.split("|")[1]} 0 ${((g.e - g.s) / dur) * +wave.split("|")[1]} 1`} preserveAspectRatio="none" style={place(g)}><path d={wave.split("|")[0]} /></svg>
+                  ))}
+                  {cutShown.map((g) => <div key={`g${g.s}`} className={"gap" + (selGap === g.s ? " sel" : "")} style={place(g)} />)}
                 </div>
               )}
               {lanes.map((n) => (
                 <div key={n.id} className={"note" + (picked.includes(n.id) ? " sel" : "")} data-note={n.id}
-                  style={{ left: n.from * pps, width: Math.max(6, (n.to - n.from) * pps), top: LANES + n.row * 22 }}
+                  style={{ left: X(n.from), width: Math.max(6, X(n.to) - X(n.from)), top: LANES + n.row * 22 }}
                   title={`${n.label}: ${fmt(n.from)} – ${fmt(n.to)}. Drag to move, drag an end to change when it shows.`}>
                   <div className="nedge l" data-note={n.id} data-side="s" />
                   <span data-note={n.id}>{n.label}</span>
                   <div className="nedge r" data-note={n.id} data-side="e" />
                 </div>
               ))}
-              <div className="playhead" style={{ left: t * pps }}><i /></div>
+              <div className="playhead" style={{ left: X(t) }}><i /></div>
             </div>
           </div>
         </div>
@@ -675,7 +750,7 @@ export function VideoApp() {
           </>
         ) : (
           <span className={note ? "note" : "hint"}>
-            {note || (drawing ? "Drawing: Excalidraw's tools and keys · new drawings show for 4 s from the playhead · scrub to place them · Done drawing to get the video keys back" : null) || "Space play · ← → frame (Shift = 1 s) · S split · Delete cut part · I / O trim start / end · drag a part's edge to trim · D draw · Ctrl+wheel zoom"}
+            {note || (drawing ? "Drawing: Excalidraw's tools and keys · new drawings show for 4 s from the playhead · scrub to place them · Done drawing to get the video keys back" : null) || "Space play · ← → frame (Shift = 1 s) · S split · click a part, then Delete · I / O trim start / end · drag a part's edge to trim · D draw · Ctrl+wheel zoom"}
           </span>
         )}
       </footer>

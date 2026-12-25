@@ -483,6 +483,8 @@ fn export_video(app: &AppHandle, w: &WebviewWindow, m: &Value, s: &Settings) -> 
     }
     let result = (|| -> Result<String> {
         if output != path {
+            // Stopping a recording copies all of it. Pasting while the edited copy renders must not send that one.
+            if action == "copy" && export::clipboard_holds(&name) { export::clear_clipboard(); }
             let label = match target { Target::Beautify => "Adding the background", Target::Chat(_) => "Making a chat-sized copy", Target::Gif => "Making a GIF", Target::Webp => "Making an animated WebP", Target::Social(..) => "Making the social-size copy", _ => "Rendering" };
             let mut last = -1.0;
             render(s, &path, &keep, &target, &output, sound, &overlays, &extras, Some(w.label()), |v| {
@@ -500,7 +502,11 @@ fn export_video(app: &AppHandle, w: &WebviewWindow, m: &Value, s: &Settings) -> 
             }
             "copy" => { export::copy_file(&output)?; format!("Copied {size}") }
             "copyPath" => { export::copy_text(&output.to_string_lossy())?; format!("Saved {}, path copied", output.file_name().unwrap_or_default().to_string_lossy()) }
-            _ => format!("Saved {} ({size})", output.file_name().unwrap_or_default().to_string_lossy()),
+            _ => {
+                // The clipboard still has the recording from before this edit: swap in what was just saved.
+                let swap = action != "share" && target == Target::Full && output != path && export::clipboard_holds(&name) && export::copy_file(&output).is_ok();
+                format!("Saved {}{} ({size})", if swap { "and copied " } else { "" }, output.file_name().unwrap_or_default().to_string_lossy())
+            }
         };
         if let Target::Chat(max) = target { if std::fs::metadata(&output)?.len() > max { note += &format!(" — still over {} MB, cut it shorter", max / 1048576); } }
         if action == "closeSave" { let _ = w.destroy(); actions::notify(app, &format!("Edits saved: {}", output.display())); }
