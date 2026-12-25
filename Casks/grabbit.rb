@@ -1,9 +1,9 @@
 cask "grabbit" do
   arch arm: "aarch64", intel: "x64"
 
-  version "2.0.21"
-  sha256 arm:   "c5f028e4a9a228d46f46b5b0d55547c5713c78b7b2aa34e8535b782dfa3f093d",
-         intel: "80a4cbc46c479c224b791e95fb212579b8ce0632a6ec1af56551beae5d7f5468"
+  version "2.0.22"
+  sha256 arm:   "2e9f1a86c6f21cf71115961e203c882a81926695e5822b46638fa468c28e77fe",
+         intel: "9e06c4083f7acdd68a14eff232aa9e5dd4990366938d0c8ce926b1b289b5476c"
 
   url "https://github.com/JakeTheRabbit/Grabbit---Screenshot-tool-for-vibe-coders/releases/download/v#{version}/Grabbit_#{version}_#{arch}.dmg"
   name "Grabbit"
