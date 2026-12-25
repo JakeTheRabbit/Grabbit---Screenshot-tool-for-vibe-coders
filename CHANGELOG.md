@@ -6,6 +6,8 @@ Installers for every version are on the [Releases](https://github.com/JakeTheRab
 
 ## [Unreleased]
 
+## [2.0.22] - 2026-12-25
+
 ### Added
 
 - **Delete cut parts from the video timeline.** Click a cut (red) part and press Delete, or press Delete with nothing selected to remove them all. The timeline closes up and shows the edited length. Ctrl+Z brings them back; dragging a part's edge outwards does too.
@@ -283,7 +285,8 @@ Grabbit 2 is a full rewrite on Tauri: one app for Windows, macOS and Linux. Tap 
 - Step recorder that writes a how-to (Markdown and `.docx`); settings backup and restore.
 - `--self-test` and CI on Windows, macOS and Linux.
 
-[Unreleased]: https://github.com/JakeTheRabbit/Grabbit---Screenshot-tool-for-vibe-coders/compare/v2.0.21...HEAD
+[Unreleased]: https://github.com/JakeTheRabbit/Grabbit---Screenshot-tool-for-vibe-coders/compare/v2.0.22...HEAD
+[2.0.22]: https://github.com/JakeTheRabbit/Grabbit---Screenshot-tool-for-vibe-coders/compare/v2.0.21...v2.0.22
 [2.0.21]: https://github.com/JakeTheRabbit/Grabbit---Screenshot-tool-for-vibe-coders/compare/v2.0.20...v2.0.21
 [2.0.20]: https://github.com/JakeTheRabbit/Grabbit---Screenshot-tool-for-vibe-coders/compare/v2.0.19...v2.0.20
 [2.0.19]: https://github.com/JakeTheRabbit/Grabbit---Screenshot-tool-for-vibe-coders/compare/v2.0.18...v2.0.19
