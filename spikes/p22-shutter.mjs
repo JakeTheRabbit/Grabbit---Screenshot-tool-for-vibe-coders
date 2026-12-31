@@ -244,9 +244,37 @@ async function test() {
   check("capture over a capture", await waitFor(async () => (await pages()).some((x) => x.label.startsWith("over-") && x.ready), 8000));
   await sleep(300);
   check("no shutter left behind it", shutters().length === 0);
-  for (const x of await pages()) if (x.label.startsWith("over-")) { await ev(x.t, "window.__TAURI_INTERNALS__.invoke('picker_cancel')"); break; }
+  const overs = async () => (await pages()).filter((x) => x.label.startsWith("over-") && x.ready);
+  const tell = (t, c, args) => ev(t, `window.__TAURI_INTERNALS__.invoke("${c}", ${JSON.stringify(args)})`);
+  const o = (await overs())[0], was = await number(o.t);
+  await tell(o.t, "picker_delay", { secs: 0, capture: was });
+  check("Delay in the second picker opens a new one over the first", await waitFor(async () => { const x = (await overs())[0]; return x && (await number(x.t)) > was; }, 5000));
   await sleep(300);
+  await tell((await overs())[0].t, "picker_cancel", {});
+  check("then the first is still there, with its picture", await waitFor(() => pagesUp().length === screens, 3000) && (await number((await basePages())[0].t)) < was, pagesUp().length);
   await close();
+
+  // The first picker closed while the second is on its way, at different moments: both go, and the next capture works.
+  let both = 0;
+  const waits = [0, 60, 150, 300, 500];
+  for (const wait of waits) {
+    await capture();
+    await waitFor(async () => { const p = await basePages(); return p.length === screens && p.every((x) => x.ready); });
+    const b = (await basePages())[0].t, num = await number(b);
+    run("capture");
+    await waitFor(() => !shutters().length);
+    await sleep(wait);
+    await tell(b, "picker_cancel", { capture: num });
+    await sleep(900);
+    if (await gone()) both++;
+  }
+  check("the first picker closed under the second: both go", both === waits.length, `${both} of ${waits.length}`);
+  s = await capture();
+  drag(s[0], 300, 300, 700, 600);
+  p = await taken();
+  check("and the next capture works", p?.size === "400 × 300" && p.label.startsWith("picker-"), p?.size);
+  await close();
+  check("and closes", !pagesUp().length);
 
   // The real capture key (one nobody has), held down: the picker turns into the recording picker.
   await quiet();

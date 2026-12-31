@@ -1,6 +1,6 @@
 // What happens to a picked area: one place for every action on the bar, the tray and the hotkeys.
 
-use crate::{capture, editor, export, mark, ocr, picker::Picked, record, state, AppState};
+use crate::{capture, editor, export, mark, ocr, picker::{Picked, Shot}, record, state, AppState};
 use image::RgbaImage;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
@@ -10,17 +10,17 @@ pub fn notify(app: &AppHandle, text: &str) {
     quick_show(app, None, text);
 }
 
-fn grab(st: &AppState, frames: &[capture::Frame], p: &Picked) -> anyhow::Result<RgbaImage> {
+fn grab(shot: &Shot, p: &Picked) -> anyhow::Result<RgbaImage> {
+    let frames = &shot.frames;
     if !p.extra.is_empty() {
         let parts: Vec<(RgbaImage, i32, i32)> = p.extra.iter().chain(std::iter::once(&(p.x, p.y, p.width, p.height)))
             .map(|&(x, y, w, h)| (capture::crop(frames, x, y, w, h), x, y)).collect();
         return Ok(capture::combine(&parts, p.layout.as_deref().unwrap_or("row")));
     }
-    let all = st.windows.lock().unwrap().clone();
     let img = match p.windows.as_slice() {
         [] => capture::crop(frames, p.x, p.y, p.width, p.height),
         [id] => capture::capture_window(*id).or_else(|_| Ok::<_, anyhow::Error>(capture::crop(frames, p.x, p.y, p.width, p.height)))?,
-        ids => capture::compose_windows(ids, &all)?,
+        ids => capture::compose_windows(ids, &shot.windows)?,
     };
     Ok(img)
 }
@@ -60,36 +60,34 @@ fn separate(app: &AppHandle, st: &AppState, frames: Vec<capture::Frame>, p: &Pic
     Ok(())
 }
 
-pub async fn run(app: &AppHandle, p: Picked) {
-    if let Err(e) = run_inner(app, p).await { notify(app, &format!("{e}")); }
+pub async fn run(app: &AppHandle, p: Picked, shot: Shot) {
+    if let Err(e) = run_inner(app, p, shot).await { notify(app, &format!("{e}")); }
 }
 
-async fn run_inner(app: &AppHandle, p: Picked) -> anyhow::Result<()> {
+async fn run_inner(app: &AppHandle, p: Picked, shot: Shot) -> anyhow::Result<()> {
     let st = state(app);
-    // They go with this action: the next capture may bring its own before it's done.
-    let frames = std::mem::take(&mut *st.frames.lock().unwrap());
     if p.action == "record" {
-        drop(frames);
+        drop(shot);
         return record::start(app, (p.x, p.y, p.width, p.height));
     }
     if p.action == "scroll" {
-        drop(frames);
+        drop(shot);
         *st.last_rect.lock().unwrap() = Some((p.x, p.y, p.width, p.height));
         crate::scroll::start(app, (p.x, p.y, p.width, p.height));
         return Ok(());
     }
     if p.layout.as_deref() == Some("separate") && !p.extra.is_empty() && matches!(p.action.as_str(), "default" | "copy" | "reduced" | "chat" | "edit" | "save") {
-        return separate(app, st, frames, &p);
+        return separate(app, st, shot.frames, &p);
     }
-    let mut img = grab(st, &frames, &p)?;
+    let mut img = grab(&shot, &p)?;
     if crate::batch::narrating() {
-        let title = match p.windows.as_slice() { [id] => st.windows.lock().unwrap().iter().find(|w| w.id == *id).map(|w| w.title.clone()).unwrap_or_default(), _ => String::new() };
+        let title = match p.windows.as_slice() { [id] => shot.windows.iter().find(|w| w.id == *id).map(|w| w.title.clone()).unwrap_or_default(), _ => String::new() };
         crate::batch::add_capture(app, &img, &title);
     }
     if let Some((w, h)) = p.size { img = image::imageops::resize(&img, w, h, image::imageops::FilterType::Lanczos3); }
     *st.last_rect.lock().unwrap() = Some((p.x, p.y, p.width, p.height));
     let s = st.settings.lock().unwrap().clone();
-    crate::history::set_context(&p.windows, (p.x, p.y, p.width, p.height), &st.windows.lock().unwrap());
+    crate::history::set_context(&p.windows, (p.x, p.y, p.width, p.height), &shot.windows);
     let name = if s.smart_names { crate::history::smart_name() } else { export::stamp_name("Grabbit") };
     let id = mark::capture_id();
 
@@ -98,8 +96,9 @@ async fn run_inner(app: &AppHandle, p: Picked) -> anyhow::Result<()> {
         a => a,
     };
     if s.keep_full_screen && s.auto_save && !action.starts_with("ocr") && action != "qr" {
-        crate::history::keep_full_screen(&s, &frames, (p.x, p.y, p.width, p.height), &name);
+        crate::history::keep_full_screen(&s, &shot.frames, (p.x, p.y, p.width, p.height), &name);
     }
+    let Shot { frames, windows, .. } = shot;
     drop(frames);
     match action {
         "copy" | "reduced" | "chat" | "path" | "pin" | "share" => {
@@ -127,7 +126,7 @@ async fn run_inner(app: &AppHandle, p: Picked) -> anyhow::Result<()> {
             let tmp = std::env::temp_dir().join("Grabbit").join(format!("{name}.png"));
             std::fs::create_dir_all(tmp.parent().unwrap())?;
             std::fs::write(&tmp, export::png_bytes(&out, None)?)?;
-            let title = match p.windows.as_slice() { [id] => st.windows.lock().unwrap().iter().find(|w| w.id == *id).map(|w| w.title.clone()).unwrap_or_default(), _ => String::new() };
+            let title = match p.windows.as_slice() { [id] => windows.iter().find(|w| w.id == *id).map(|w| w.title.clone()).unwrap_or_default(), _ => String::new() };
             crate::voice::open(app, &tmp, None, &title);
         }
         "save" => {
@@ -274,9 +273,9 @@ pub fn copy_file_image(app: AppHandle, path: String) -> Result<(), String> {
 }
 
 /// "Capture again in N s": close the picker, wait, then freeze the screens afresh (menus can be opened meanwhile).
-#[tauri::command]
-pub fn picker_delay(app: AppHandle, secs: u64) {
-    crate::picker::close_pickers(&app);
+#[tauri::command(async)]
+pub fn picker_delay(app: AppHandle, window: tauri::WebviewWindow, secs: u64, capture: u64) {
+    if !crate::picker::cancel(&app, &window, Some(capture)) { return; }
     notify(&app, &format!("Capturing in {secs} s…"));
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(secs));

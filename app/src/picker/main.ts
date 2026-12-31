@@ -365,7 +365,7 @@ async function act(id: string) {
     if (sel && keptP.length < MAX_AREAS - 1) keepSel();
     return;
   }
-  if (id.startsWith("delay")) { await invoke("picker_delay", { secs: Number(id.slice(5)) }); return; }
+  if (id.startsWith("delay")) { await invoke("picker_delay", { secs: Number(id.slice(5)), capture: info.capture }); return; }
   if (id === "folder" || id === "history") { await cancel(); await invoke(id === "folder" ? "open_captures_folder" : "open_history", {}); return; }
   // Finishing a multi-area capture with nothing selected: the last kept area is the current one.
   if (!sel && keptP.length) { sel = toLocal(keptP.pop()!); fromWindow = null; }

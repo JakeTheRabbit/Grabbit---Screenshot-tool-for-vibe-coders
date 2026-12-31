@@ -80,7 +80,7 @@ fn tap_or_hold(app: &AppHandle, pressed: bool) {
     if DOWN.swap(true, Ordering::SeqCst) { return; }   // key auto-repeat
     // While recording the key stops it, and that's all it does.
     if crate::record::is_recording(app) { DOWN.store(false, Ordering::SeqCst); picker::start(app, picker::Mode::Pick); return; }
-    picker::start(app, picker::Mode::Pick);
+    let run = picker::press(app, picker::Mode::Pick);
     let hold = state(app).settings.lock().unwrap().hold_to_record_ms;
     if hold == 0 { DOWN.store(false, Ordering::SeqCst); return; }
     let me = PRESS.fetch_add(1, Ordering::SeqCst) + 1;
@@ -90,11 +90,13 @@ fn tap_or_hold(app: &AppHandle, pressed: bool) {
         loop {
             std::thread::sleep(Duration::from_millis(25));
             if !DOWN.load(Ordering::SeqCst) || PRESS.load(Ordering::SeqCst) != me { return; }
+            // Closed, and another capture started some other way: this key isn't about that one.
+            if !picker::held(run) { return; }
             let ms = t0.elapsed().as_millis() as u64;
             if ms >= HINT_AFTER_MS { picker::hold(&app, (ms - HINT_AFTER_MS) as f64 / (hold - HINT_AFTER_MS).max(1) as f64); }
             if ms >= hold {
                 // Claim the press, so letting go doesn't undo it.
-                if DOWN.swap(false, Ordering::SeqCst) { picker::set_mode(&app, picker::Mode::Record); }
+                if DOWN.swap(false, Ordering::SeqCst) { picker::set_mode(&app, picker::Mode::Record, run); }
                 return;
             }
         }
