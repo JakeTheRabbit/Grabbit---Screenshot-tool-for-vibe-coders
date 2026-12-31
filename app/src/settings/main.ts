@@ -155,6 +155,7 @@ const SECTIONS: Record<string, () => Field[]> = {
   General: () => [
     { kind: "custom", render: themeRow },
     { kind: "toggle", key: "instant_capture", label: "Instant capture (uses more memory)", help: "Keeps the capture screens loaded so the wheel opens in about 0.1 s instead of under a second. Uses roughly 200–1000 MB of RAM all the time, depending on how many screens you have. Off: Grabbit idles at about 15 MB" },
+    ...(os === "windows" ? [{ kind: "toggle", key: "fast_picker", label: "Show the frozen screen straight away", help: "Draws it with the graphics card while the wheel gets ready. Turn it off if the capture screen flickers or looks wrong" } as Field] : []),
     { kind: "toggle", key: "auto_update", label: "Update automatically", help: "Grabbit looks for a new version when it starts and twice a day, downloads it quietly, and asks before restarting. Or use Check for updates in the tray menu" },
     { kind: "select", key: "after_capture", label: "After picking an area", options: [["Ask", "Show the action bar"], ["Copy", "Copy straight away"], ["Edit", "Open the editor"]] },
     { kind: "toggle", key: "auto_save", label: "Keep a copy of every capture", help: "Full size, in the Grabbit folder below" },

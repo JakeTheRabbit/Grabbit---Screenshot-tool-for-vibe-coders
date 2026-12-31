@@ -89,6 +89,8 @@ pub struct Settings {
     /// default): they're closed a minute after the last capture, Grabbit idles at about 15 MB in one process, and the
     /// wheel takes under a second to open (the screens still freeze the moment the key is pressed).
     pub instant_capture: bool,
+    /// Windows: show the frozen screens in a native window while the picker page gets ready (see shutter.rs).
+    pub fast_picker: bool,
     /// Look for a new version at start and twice a day; download it quietly and offer a restart.
     pub auto_update: bool,
     pub auto_save: bool,
@@ -163,6 +165,7 @@ impl Default for Settings {
         Settings {
             after_capture: AfterCapture::Ask,
             instant_capture: false,
+            fast_picker: true,
             auto_update: true,
             auto_save: true,
             smart_names: true,

@@ -8,6 +8,7 @@ import "../ui/base";
 import "./picker.css";
 import { os } from "../bridge";
 import { icon, type Icon } from "../ui/icons";
+import { onThemeChange } from "../ui/theme";
 
 type Win = { id: number; title: string; app: string; x: number; y: number; width: number; height: number };
 type Info = { frame: number; x: number; y: number; width: number; height: number; mode: "Pick" | "Screen" | "Record"; windows: Win[]; last_rect: [number, number, number, number] | null; os: string };
@@ -477,15 +478,20 @@ canvas.addEventListener("pointerup", (e) => {
   // A click: a window (Ctrl/Cmd+click adds windows), or the whole screen when there's no window there.
   const w = winAt(e.clientX, e.clientY);
   if ((e.ctrlKey || e.metaKey) && w) {
-    picked = picked.includes(w.id) ? picked.filter((i) => i !== w.id) : [...picked, w.id];
-    hint.hidden = false; hint.innerHTML = `${picked.length} window${picked.length === 1 ? "" : "s"} picked · <kbd>Enter</kbd> to copy them together`;
-    void showBarFor(picked);
-    draw();
+    pickWindow(w.id);
     return;
   }
   if (w) { select(clampR(local(w)), [w.id]); quickAction(e); }
   else { select({ x: 0, y: 0, w: innerWidth, h: innerHeight }); quickAction(e); }
 });
+
+/** Ctrl/Cmd+click: a window joins the picked ones, or leaves them. */
+function pickWindow(id: number) {
+  picked = picked.includes(id) ? picked.filter((i) => i !== id) : [...picked, id];
+  hint.hidden = false; hint.innerHTML = `${picked.length} window${picked.length === 1 ? "" : "s"} picked · <kbd>Enter</kbd> to copy them together`;
+  void showBarFor(picked);
+  draw();
+}
 
 async function showBarFor(ids: number[]) {
   if (!ids.length) { select(null); return; }
@@ -497,7 +503,7 @@ async function showBarFor(ids: number[]) {
 }
 
 /** Holding a modifier as you let go skips the bar: Ctrl/Cmd = editor, Shift = smaller, Alt = chat size. */
-function quickAction(e: PointerEvent) {
+function quickAction(e: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean; altKey: boolean }) {
   if (info.mode === "Record") return;
   if (e.ctrlKey || e.metaKey) void act("edit");
   else if (e.shiftKey) void act("reduced");
@@ -595,6 +601,34 @@ function open(frame: number, given?: { info: Info; buf: ArrayBuffer }) {
 void me.listen<number>("open", (e) => open(e.payload)).then(() => invoke<number | null>("picker_pending")).then((f) => { if (f != null) open(f); });
 void me.listen("reset", reset);
 webview?.addEventListener("sharedbufferreceived", (e: { additionalData: Info; getBuffer(): ArrayBuffer }) => open(e.additionalData.frame, { info: e.additionalData, buf: e.getBuffer() }));
+// Windows: a native window (shutter.rs) shows the frozen screen first, and this page carries on from what was done there.
+// Positions are in physical pixels from the screen's corner.
+type Mods = { ctrl: boolean; shift: boolean; alt: boolean };
+type Key = Mods & { key: string; code: string };
+type Handoff = { mouse: [number, number] | null; rect: R | null; window: number | null; mods: Mods; keys: Key[] };
+const typed = (e: Key) => dispatchEvent(new KeyboardEvent("keydown", { key: e.key, code: e.code, ctrlKey: e.ctrl, shiftKey: e.shift, altKey: e.alt, cancelable: true }));
+void me.listen<Handoff>("handoff", ({ payload: h }) => {
+  if (h.mouse) { mouse = { x: h.mouse[0] / k, y: h.mouse[1] / k }; hoverWin = winAt(mouse.x, mouse.y); }
+  if (h.window != null && h.mods.ctrl) pickWindow(h.window);
+  else if (h.rect) {
+    select({ x: h.rect.x / k, y: h.rect.y / k, w: h.rect.w / k, h: h.rect.h / k }, h.window != null ? [h.window] : null);
+    quickAction({ ctrlKey: h.mods.ctrl, metaKey: false, shiftKey: h.mods.shift, altKey: h.mods.alt });
+  } else draw();
+  h.keys.forEach(typed);
+  // Once this is painted the window can cover the native one. (A hidden window may not paint, so a timer stands in.)
+  let told = false;
+  const tell = () => { if (!told) { told = true; void invoke("picker_takeover"); } };
+  requestAnimationFrame(() => requestAnimationFrame(tell));
+  setTimeout(tell, 80);
+});
+void me.listen<Key>("handoff-key", (e) => typed(e.payload));
+function tellAccent() {
+  // A canvas gives any CSS colour back as #rrggbb.
+  lctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim();
+  void invoke("picker_accent", { colour: lctx.fillStyle });
+}
+if (os === "windows") { tellAccent(); onThemeChange(tellAccent); }
+
 // A multi-area capture can span screens: every picker shares the kept areas, and a new drag on one screen clears the
 // selection on the others (Ctrl+drag keeps it instead).
 void listen<[number, number, number, number][]>(ev("picker-kept"), (e) => { if (!info) return; keptP = e.payload; if (!sel && keptP.length && !drag) showKeptHint(); draw(); });

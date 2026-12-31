@@ -23,6 +23,9 @@ mod settings;
 mod scroll;
 mod selftest;
 mod share;
+#[cfg(windows)]
+mod shutter;
+mod shutter_model;
 mod steps;
 mod studio;
 mod timelapse;
@@ -219,6 +222,8 @@ pub fn run() {
             picker::picker_info,
             picker::picker_shown,
             picker::picker_pending,
+            picker::picker_takeover,
+            picker::picker_accent,
             picker::picked,
             picker::picker_cancel,
             editor::editor_msg,
@@ -281,6 +286,8 @@ pub fn run() {
                 });
             }
             tray(app.handle())?;
+            #[cfg(windows)]
+            picker::listen_to_shutter(app.handle());
             history::start_reminders(app.handle());
             hotkey::register_all(app.handle());
             let h = app.handle().clone();

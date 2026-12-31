@@ -33,7 +33,13 @@ pub fn stage(s: &'static str) { *STAGE.lock().unwrap() = s; }
 
 /// All monitors, grabbed in parallel so they're frozen at the same moment.
 /// GRABBIT_DEMO_FRAME=<picture>: every monitor shows that picture instead (README screenshots of a made-up page).
-pub fn freeze_all() -> Result<Vec<Frame>> {
+pub fn freeze_all() -> Result<Vec<Frame>> { freeze_shown(None) }
+
+/// `shutter`: a capture the shutter shows (Windows): each screen's picture goes to it as soon as it's on the graphics
+/// card, before the pixels are read back into memory here.
+pub fn freeze_shown(shutter: Option<u64>) -> Result<Vec<Frame>> {
+    #[cfg(not(windows))]
+    let _ = shutter;
     stage("listing screens");
     if let Ok(demo) = std::env::var("GRABBIT_DEMO_FRAME") {
         let pic = image::open(&demo).context("GRABBIT_DEMO_FRAME")?;
@@ -51,7 +57,7 @@ pub fn freeze_all() -> Result<Vec<Frame>> {
     if !dxgi::HUNG.load(std::sync::atomic::Ordering::SeqCst) {
         stage("capturing with the graphics card");
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || { let _ = tx.send(dxgi::freeze(n)); });
+        std::thread::spawn(move || { let _ = tx.send(dxgi::freeze(n, shutter)); });
         match rx.recv_timeout(std::time::Duration::from_secs(2)) {
             Ok(Ok(f)) => return Ok(f),
             Ok(Err(e)) => log::warn!("fast capture unavailable ({e:#}); using GDI"),
@@ -61,6 +67,9 @@ pub fn freeze_all() -> Result<Vec<Frame>> {
             }
         }
     }
+    // GDI would see the shutter's windows.
+    #[cfg(windows)]
+    if shutter.is_some() { crate::shutter::hide_all(); std::thread::sleep(std::time::Duration::from_millis(50)); }
     stage("capturing with GDI");
     // xcap's Monitor can't cross threads, so each thread looks its monitor up again.
     std::thread::scope(|sc| {
@@ -95,12 +104,15 @@ mod dxgi {
     use std::sync::Mutex;
     use windows::core::Interface;
     use windows::Win32::Graphics::{Direct3D::*, Direct3D11::*, Dxgi::{Common::*, *}};
-    use windows::Win32::{Foundation::HMODULE, UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI}};
+    use windows::Win32::{Foundation::{HMODULE, RECT}, UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI}};
 
     struct Gpu { dev: ID3D11Device, ctx: ID3D11DeviceContext, outputs: Vec<IDXGIOutput1> }
     // D3D11 devices are free-threaded and the context is made multithread-protected below.
     unsafe impl Send for Gpu {}
     unsafe impl Sync for Gpu {}
+    /// An output on its way to the one thread that captures it.
+    struct Out<'a>(&'a IDXGIOutput1);
+    unsafe impl Send for Out<'_> {}
     static GPUS: Mutex<Vec<Gpu>> = Mutex::new(Vec::new());
     /// Set when a GPU capture never came back: its thread may still hold GPUS, so it's never touched again.
     pub static HUNG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -126,16 +138,36 @@ mod dxgi {
     pub fn prepare() {
         let Ok(mut cache) = GPUS.try_lock() else { return };
         if cache.is_empty() { *cache = gpus().unwrap_or_default(); }
+        if crate::shutter::available() { for g in cache.iter() { for o in &g.outputs { if let Some((r, scale)) = place(o) { crate::shutter::make(&g.dev, r, scale); } } } }
     }
 
-    pub fn freeze(monitors: usize) -> Result<Vec<Frame>> {
+    /// Where an output is on the desktop, and its scale.
+    fn place(o: &IDXGIOutput1) -> Option<(RECT, f32)> {
+        let od = unsafe { o.GetDesc() }.ok()?;
+        let (mut dx, mut dy) = (96, 96);
+        let _ = unsafe { GetDpiForMonitor(od.Monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) };
+        Some((od.DesktopCoordinates, dx as f32 / 96.0))
+    }
+
+    pub fn freeze(monitors: usize, shutter: Option<u64>) -> Result<Vec<Frame>> {
         let mut cache = GPUS.lock().unwrap();
         if cache.iter().map(|g| g.outputs.len()).sum::<usize>() != monitors { *cache = gpus()?; }
+        // The driver takes one screen at a time, so the one being looked at goes first.
+        let mut order: Vec<(&Gpu, &IDXGIOutput1, Option<(RECT, f32)>)> = cache.iter().flat_map(|g| g.outputs.iter().map(move |o| (g, o, place(o)))).collect();
+        if shutter.is_some() {
+            let (x, y) = crate::shutter::cursor();
+            order.sort_by_key(|(_, _, p)| !p.is_some_and(|(r, _)| x >= r.left && y >= r.top && x < r.right && y < r.bottom));
+            for (g, _, p) in &order { if let Some((r, scale)) = p { crate::shutter::make(&g.dev, *r, *scale); } }
+        }
+        // The others start once it has its picture (or soon after, if it has nothing to show).
+        let (first_done, wake) = (&Mutex::new(shutter.is_none()), &std::sync::Condvar::new());
         let results: Vec<(Option<(i32, i32)>, Result<Frame>)> = std::thread::scope(|sc| {
-            let jobs: Vec<_> = cache.iter().flat_map(|g| g.outputs.iter().map(move |o| sc.spawn(move || {
-                let at = unsafe { o.GetDesc() }.ok().map(|d| (d.DesktopCoordinates.left, d.DesktopCoordinates.top));
-                (at, grab(g, o))
-            }))).collect();
+            let jobs: Vec<_> = order.iter().enumerate().map(|(i, &(g, o, p))| { let o = Out(o); sc.spawn(move || {
+                let o = o;
+                if i > 0 { let _ = wake.wait_timeout_while(first_done.lock().unwrap(), std::time::Duration::from_millis(60), |done| !*done); }
+                let r = grab(g, o.0, shutter, &|| if i == 0 { *first_done.lock().unwrap() = true; wake.notify_all(); });
+                (p.map(|(r, _)| (r.left, r.top)), r)
+            }) }).collect();
             jobs.into_iter().map(|j| j.join().unwrap_or((None, Err(anyhow::anyhow!("capture thread panicked"))))).collect()
         });
         let mut frames = Vec::new();
@@ -155,9 +187,9 @@ mod dxgi {
         Ok(frames)
     }
 
-    fn grab(g: &Gpu, out: &IDXGIOutput1) -> Result<Frame> {
+    fn grab(g: &Gpu, out: &IDXGIOutput1, shutter: Option<u64>, taken: &dyn Fn()) -> Result<Frame> {
         unsafe {
-            let od = out.GetDesc()?;
+            let (r, scale) = place(out).context("screen gone")?;
             let dup = out.DuplicateOutput(&g.dev)?;
             let (mut info, mut res) = (DXGI_OUTDUPL_FRAME_INFO::default(), None);
             // The first frame after duplicating is often empty, and moving the mouse sends pointer-only ones; the
@@ -176,23 +208,36 @@ mod dxgi {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             tex.GetDesc(&mut desc);
             anyhow::ensure!(desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM, "screen format {:?}", desc.Format);
+            let rot = dup.GetDesc().Rotation.0;
+            if let Some(session) = shutter {
+                let d = D3D11_TEXTURE2D_DESC { Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, CPUAccessFlags: 0, MiscFlags: 0, ..desc };
+                let mut copy = None;
+                g.dev.CreateTexture2D(&d, None, Some(&mut copy))?;
+                let copy = copy.context("no texture")?;
+                crate::shutter::gpu(|| g.ctx.CopyResource(&copy, &tex));
+                crate::shutter::shot(session, crate::shutter::Shot { dev: g.dev.clone(), tex: copy, rect: r, rot, scale });
+            }
+            taken();
             desc.Usage = D3D11_USAGE_STAGING; desc.BindFlags = 0; desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32; desc.MiscFlags = 0;
             let mut staging = None;
             g.dev.CreateTexture2D(&desc, None, Some(&mut staging))?;
             let staging = staging.context("no staging texture")?;
-            g.ctx.CopyResource(&staging, &tex);
+            crate::shutter::gpu(|| g.ctx.CopyResource(&staging, &tex));
             drop(tex);
             dup.ReleaseFrame()?;
             let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-            g.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+            // Asked for again and again instead of waited for, so the shutter can draw meanwhile.
+            loop {
+                match crate::shutter::gpu(|| g.ctx.Map(&staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut map))) {
+                    Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => std::thread::sleep(std::time::Duration::from_millis(1)),
+                    r => break r?,
+                }
+            }
             let (tw, th, pitch) = (desc.Width as usize, desc.Height as usize, map.RowPitch as usize);
             let src = std::slice::from_raw_parts(map.pData as *const u8, pitch * th);
-            let (rgba, w, h) = super::from_bgra(src, pitch, tw, th, dup.GetDesc().Rotation.0);
-            g.ctx.Unmap(&staging, 0);
-            let (mut dx, mut dy) = (96, 96);
-            let _ = GetDpiForMonitor(od.Monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-            let r = od.DesktopCoordinates;
-            Ok(Frame { x: r.left, y: r.top, scale: dx as f32 / 96.0, image: image::RgbaImage::from_raw(w as u32, h as u32, rgba).context("frame size")? })
+            let (rgba, w, h) = super::from_bgra(src, pitch, tw, th, rot);
+            crate::shutter::gpu(|| g.ctx.Unmap(&staging, 0));
+            Ok(Frame { x: r.left, y: r.top, scale, image: image::RgbaImage::from_raw(w as u32, h as u32, rgba).context("frame size")? })
         }
     }
 }
