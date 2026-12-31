@@ -282,6 +282,7 @@ fn start_now(app: &AppHandle, mode: Mode, run: u64) {
         if RUN.load(SeqCst) != run { return; }
         // Set first: holding the key can switch it to Record while the screens are still being grabbed.
         *MODE.lock().unwrap() = mode;
+        *NEXT.lock().unwrap() = None;
         GEN.fetch_add(1, SeqCst) + 1
     };
     let over = || GEN.load(SeqCst) != me;
@@ -483,6 +484,7 @@ pub fn held(run: u64) -> bool { RUN.load(SeqCst) == run }
 pub fn set_mode(app: &AppHandle, mode: Mode, run: u64) {
     let _l = LIFE.lock().unwrap();
     if !held(run) { return; }
+    if let Some(m) = NEXT.lock().unwrap().as_mut() { *m = mode; return; }
     *MODE.lock().unwrap() = mode;
     #[cfg(windows)]
     crate::shutter::record(mode == Mode::Record);
@@ -491,6 +493,8 @@ pub fn set_mode(app: &AppHandle, mode: Mode, run: u64) {
 
 /// How far the capture key's hold has come (0–1), or -1 when it was let go in time.
 pub fn hold(app: &AppHandle, f: f64) {
+    // (Not in the first picker, when the key is about a second one that isn't there yet.)
+    if NEXT.lock().unwrap().is_some() { return; }
     #[cfg(windows)]
     if !OVER.load(SeqCst) { crate::shutter::hold(f); }
     let _ = app.emit(&event("hold"), f);
@@ -628,6 +632,8 @@ pub fn picker_accent(colour: String) {
 // carries on, so a recording started from the second one films what you do next in the first.
 
 static OVER: AtomicBool = AtomicBool::new(false);
+/// The mode of a second picker that's on its way: holding the key changes that, not the first picker's.
+static NEXT: Mutex<Option<Mode>> = Mutex::new(None);
 /// Numbers the second pickers, well away from the captures' own numbers.
 static OVER_ID: AtomicU64 = AtomicU64::new(1 << 40);
 /// The first picker's frames, windows and mode while the second one is up.
@@ -645,6 +651,11 @@ fn current(w: &tauri::WebviewWindow, id: Option<u64>) -> bool {
 pub fn event(name: &str) -> String { if OVER.load(SeqCst) { format!("over-{name}") } else { name.to_string() } }
 
 fn start_over(app: &AppHandle, mode: Mode, run: u64) {
+    {
+        let _l = LIFE.lock().unwrap();
+        if RUN.load(SeqCst) != run { return; }
+        *NEXT.lock().unwrap() = Some(mode);
+    }
     // The first picker has to be there, as pages, before a second one can go over it: a page still loading would open
     // with the second one's picture.
     #[cfg(windows)]
@@ -652,6 +663,7 @@ fn start_over(app: &AppHandle, mode: Mode, run: u64) {
     let covered = || { #[cfg(windows)] { crate::shutter::any() } #[cfg(not(windows))] { false } };
     let t = std::time::Instant::now();
     while covered() || (DRAWN.load(SeqCst) as usize) < pickers(app).len() {
+        if !OPEN.load(SeqCst) || RUN.load(SeqCst) != run { return; }
         // (A page that crashed never comes; the others will do.)
         if t.elapsed().as_secs() >= 3 { if covered() || !SHOWN.load(SeqCst) { return; } break; }
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -680,7 +692,7 @@ fn start_over(app: &AppHandle, mode: Mode, run: u64) {
         if gone() { return; }
         let old = (std::mem::replace(&mut *st.frames.lock().unwrap(), frames), std::mem::replace(&mut *st.windows.lock().unwrap(), windows), *MODE.lock().unwrap());
         *STASH.lock().unwrap() = Some(old);
-        *MODE.lock().unwrap() = mode;
+        *MODE.lock().unwrap() = NEXT.lock().unwrap().take().unwrap_or(mode);
     }
     let origins: Vec<(i32, i32)> = st.frames.lock().unwrap().iter().map(|f| (f.x, f.y)).collect();
     for (i, m) in app.available_monitors().unwrap_or_default().iter().enumerate() {

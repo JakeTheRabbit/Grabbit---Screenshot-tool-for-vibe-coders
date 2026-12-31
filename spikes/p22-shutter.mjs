@@ -282,12 +282,28 @@ async function test() {
   // The real capture key (one nobody has), held down: the picker turns into the recording picker.
   await quiet();
   const keys = [0x11, 0x12, 0x10, 0x87];
-  for (const k of keys) u.keybd_event(k, 0, 0, 0n);
-  await sleep(1500);
-  for (const k of keys.toReversed()) u.keybd_event(k, 0, 2, 0n);
+  const press = async (time) => { for (const k of keys) u.keybd_event(k, 0, 0, 0n); await sleep(time); for (const k of keys.toReversed()) u.keybd_event(k, 0, 2, 0n); };
+  await press(1500);
   await waitFor(async () => (await pages()).every((x) => x.ready));
   const hints = (await pages()).filter((x) => x.label.startsWith("picker-")).map((x) => x.hint);
   check("holding the capture key turns it into Record", hints.length > 0 && hints.every((h) => h.startsWith("Drag the area to record")), hints[0]);
+  await close();
+
+  // Held over an open picker that has one page still loading: the second becomes the recording picker, not the first.
+  const slow = (await basePages())[1].t;
+  await ev(slow, "window.__real = window.createImageBitmap; window.createImageBitmap = async (d) => { await new Promise((r) => setTimeout(r, 2000)); return window.__real.call(window, d); }; 1");
+  await capture();
+  // (Until the first has started: a press before that belongs to the first.)
+  await waitFor(async () => (await basePages()).filter((x) => x.ready).length === screens - 1);
+  await sleep(200);
+  await press(1300);
+  await waitFor(async () => (await overs()).length === screens, 8000);
+  await ev(slow, "window.createImageBitmap = window.__real; 1");
+  const top = await overs();
+  if (top.length) await tell(top[0].t, "picker_cancel", {});
+  await sleep(300);
+  const under = (await basePages()).map((x) => x.hint);
+  check("held over a picker: the second one records, the first stays as it was", top.length === screens && top.every((x) => x.hint.startsWith("Drag the area to record")) && under.length === screens && !under.some((h) => / record/.test(h)), `${top[0]?.hint} / ${under[0]}`);
   await close();
 
   // Quick, repeated use leaves nothing on screen.
@@ -391,7 +407,7 @@ async function test() {
 
   // The capture key again while the first picker's pages are still loading, at different moments: the first must be
   // there once the second (if it came) is closed, and the next capture must work.
-  let kept2 = 0;
+  let kept2 = 0, seconds = 0;
   const presses = [0, 150, 400, 800];
   for (const wait of presses) {
     await startApp({ shutter: false, instant: false });
@@ -399,7 +415,7 @@ async function test() {
     await waitFor(async () => (await targets()).some((t) => t.url.includes("picker.html")));
     await sleep(wait);
     run("capture");
-    await waitFor(async () => (await overs()).length === screens, 2500);
+    if (await waitFor(async () => (await overs()).length === screens, 2500)) seconds++;
     for (const x of (await overs()).slice(0, 1)) await tell(x.t, "picker_cancel", {});
     await sleep(300);
     const up = pagesUp().length, base = await basePages();
@@ -411,7 +427,7 @@ async function test() {
     if (up === screens && shut && again) kept2++; else console.log(`  after ${wait} ms: ${up} up, closed ${shut}, again ${again}`);
     await stopApp();
   }
-  check("pressed twice while the pages load: the first picker is always there", kept2 === presses.length, `${kept2} of ${presses.length}`);
+  check("pressed twice while the pages load: the first picker is always there", kept2 === presses.length && seconds > 0, `${kept2} of ${presses.length}, a second one came up ${seconds} times`);
 }
 
 const stats = (v) => { const s = [...v].sort((a, b) => a - b); return s.length ? `min ${s[0].toFixed(1)}  median ${((s[(s.length - 1) >> 1] + s[s.length >> 1]) / 2).toFixed(1)}  max ${s.at(-1).toFixed(1)} ms  (n=${s.length})` : "none"; };
