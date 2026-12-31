@@ -306,6 +306,22 @@ async function test() {
   check("held over a picker: the second one records, the first stays as it was", top.length === screens && top.every((x) => x.hint.startsWith("Drag the area to record")) && under.length === screens && !under.some((h) => / record/.test(h)), `${top[0]?.hint} / ${under[0]}`);
   await close();
 
+  // Held with a second picker already up: that one becomes the recording picker.
+  await capture();
+  await waitFor(async () => { const b = await basePages(); return b.length === screens && b.every((x) => x.ready); });
+  await sleep(300);
+  await press(60);
+  const second = await waitFor(async () => (await overs()).length === screens, 8000);
+  await sleep(500);
+  await press(1300);
+  await sleep(200);
+  const recs = (await overs()).map((x) => x.hint);
+  if (second) await tell((await overs())[0].t, "picker_cancel", {});
+  await sleep(300);
+  const kept3 = (await basePages()).map((x) => x.hint);
+  check("held with a second picker up: that one records, the first doesn't", second && recs.length === screens && recs.every((h) => h.startsWith("Drag the area to record")) && !kept3.some((h) => / record/.test(h)), `${recs[0]} / ${kept3[0]}`);
+  await close();
+
   // Quick, repeated use leaves nothing on screen.
   let shown = 0;
   for (let i = 0; i < 6; i++) { run("capture"); const x = await waitFor(() => shutters()[0]); await sleep(i * 40); if (x) post(x, KEY, ESC); if (x && await gone()) shown++; await sleep(200); }

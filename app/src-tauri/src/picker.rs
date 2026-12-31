@@ -653,7 +653,8 @@ pub fn event(name: &str) -> String { if OVER.load(SeqCst) { format!("over-{name}
 fn start_over(app: &AppHandle, mode: Mode, run: u64) {
     {
         let _l = LIFE.lock().unwrap();
-        if RUN.load(SeqCst) != run { return; }
+        // (With a second one up there's no third; holding the key is about that second one then.)
+        if RUN.load(SeqCst) != run || OVER.load(SeqCst) { return; }
         *NEXT.lock().unwrap() = Some(mode);
     }
     // The first picker has to be there, as pages, before a second one can go over it: a page still loading would open
