@@ -161,7 +161,10 @@ async function test() {
     drag(s[i], 300, 340, 700, 600);
     const p = await taken();
     check(`drag on screen ${i + 1} arrives exactly`, p?.size === "400 × 260" && Math.abs(p.left * p.k - 300) < 0.6, `${p?.size} at ${p && p.left * p.k}`);
-    if (!i) { check("the page has the keyboard", await waitFor(async () => (await pages()).find((x) => x.bar)?.focus, 1500)); check("pages cover every screen", pagesUp().length >= screens, pagesUp().length); }
+    // (Once the other screens' pages have come up too: a late one mustn't take the keyboard.)
+    await sleep(300);
+    check(`its page has the keyboard on screen ${i + 1}`, (await pages()).find((x) => x.bar)?.focus);
+    if (!i) { check("pages cover every screen", pagesUp().length >= screens, pagesUp().length); }
     await close();
   }
 
@@ -385,6 +388,30 @@ async function test() {
   check("shutter off: no native window", shutters().length === 0);
   await close();
   await stopApp();
+
+  // The capture key again while the first picker's pages are still loading, at different moments: the first must be
+  // there once the second (if it came) is closed, and the next capture must work.
+  let kept2 = 0;
+  const presses = [0, 150, 400, 800];
+  for (const wait of presses) {
+    await startApp({ shutter: false, instant: false });
+    await quiet(); run("capture");
+    await waitFor(async () => (await targets()).some((t) => t.url.includes("picker.html")));
+    await sleep(wait);
+    run("capture");
+    await waitFor(async () => (await overs()).length === screens, 2500);
+    for (const x of (await overs()).slice(0, 1)) await tell(x.t, "picker_cancel", {});
+    await sleep(300);
+    const up = pagesUp().length, base = await basePages();
+    const nums = await Promise.all(base.map((x) => number(x.t)));
+    await tell(base[0].t, "picker_cancel", { capture: nums[0] });
+    const shut = await gone();
+    run("capture");
+    const again = await waitFor(async () => pagesUp().length === screens && (await basePages()).every((x) => x.ready), 5000);
+    if (up === screens && shut && again) kept2++; else console.log(`  after ${wait} ms: ${up} up, closed ${shut}, again ${again}`);
+    await stopApp();
+  }
+  check("pressed twice while the pages load: the first picker is always there", kept2 === presses.length, `${kept2} of ${presses.length}`);
 }
 
 const stats = (v) => { const s = [...v].sort((a, b) => a - b); return s.length ? `min ${s[0].toFixed(1)}  median ${((s[(s.length - 1) >> 1] + s[s.length >> 1]) / 2).toFixed(1)}  max ${s.at(-1).toFixed(1)} ms  (n=${s.length})` : "none"; };

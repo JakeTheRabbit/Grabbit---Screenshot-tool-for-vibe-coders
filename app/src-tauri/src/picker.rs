@@ -139,6 +139,8 @@ static EPOCH: AtomicU64 = AtomicU64::new(0);
 static READY: Mutex<(Vec<String>, Vec<(String, usize)>)> = Mutex::new((Vec::new(), Vec::new()));
 /// Set when a picker page reports it has drawn its frame (picker_shown).
 static SHOWN: AtomicBool = AtomicBool::new(false);
+/// How many pages of the first picker have.
+static DRAWN: AtomicU64 = AtomicU64::new(0);
 /// Rebuilds since a picker last showed: one is tried, then the capture gives up with a message.
 static REPAIRS: AtomicU64 = AtomicU64::new(0);
 /// When the current capture started, for the "picker shown after …" log line.
@@ -185,8 +187,12 @@ pub fn cover(w: &tauri::WebviewWindow, m: &tauri::Monitor) {
 
 /// One hidden picker window per monitor: made when a capture starts (or at startup when kept ready), and again
 /// whenever the monitors change.
-pub fn warm(app: &AppHandle) {
+pub fn warm(app: &AppHandle) { warm_for(app, || true) }
+
+/// The same for a capture; `wanted` says whether that's still open.
+fn warm_for(app: &AppHandle, wanted: impl Fn() -> bool) {
     let monitors = app.available_monitors().unwrap_or_default();
+    if !wanted() { return; }
     drop_misfits(app, monitors.len());
     let e = EPOCH.load(SeqCst);
     // All screens at once: each window's page loads while the others are being made.
@@ -292,7 +298,7 @@ fn start_now(app: &AppHandle, mode: Mode, run: u64) {
         drop_misfits(app, monitors);
     }
     let builder = (mode != Mode::Screen && pickers(app).len() != monitors)
-        .then(|| { let a = app.clone(); std::thread::spawn(move || warm(&a)) });
+        .then(|| { let a = app.clone(); std::thread::spawn(move || warm_for(&a, || GEN.load(SeqCst) == me)) });
     let t0 = std::time::Instant::now();
     // The shutter shows each screen the moment it's captured; the pages get ready behind it.
     #[cfg(windows)]
@@ -354,13 +360,14 @@ fn start_now(app: &AppHandle, mode: Mode, run: u64) {
     capture::stage("making the capture windows");
     if let Some(b) = builder { let _ = b.join(); }
     let monitors = app.available_monitors().unwrap_or_default();
-    if pickers(app).len() != monitors.len() { warm(app); }
+    if pickers(app).len() != monitors.len() { warm_for(app, || !over()); }
     let origins: Vec<(i32, i32)> = state(app).frames.lock().unwrap().iter().map(|f| (f.x, f.y)).collect();
     {
         let _l = LIFE.lock().unwrap();
         if over() { return; }
         OPEN.store(true, SeqCst);
         SHOWN.store(false, SeqCst);
+        DRAWN.store(0, SeqCst);
     }
     let e = EPOCH.load(SeqCst);
     for (i, m) in monitors.iter().enumerate() {
@@ -387,7 +394,8 @@ fn start_now(app: &AppHandle, mode: Mode, run: u64) {
         let app = app.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(300));
-            if OPEN.load(SeqCst) && !SHOWN.load(SeqCst) {
+            let _l = LIFE.lock().unwrap();
+            if GEN.load(SeqCst) == me && OPEN.load(SeqCst) && !SHOWN.load(SeqCst) {
                 log::info!("picker page hasn't drawn yet; showing its windows");
                 activate(&app);
                 for w in pickers(&app) { let _ = w.show(); }
@@ -419,7 +427,7 @@ fn send_frame(app: &AppHandle, w: &tauri::WebviewWindow, frame: usize) {
     #[cfg(windows)]
     {
         let (app2, label) = (app.clone(), w.label().to_string());
-        let Some(info) = info(app, frame).and_then(|i| serde_json::to_string(&i).ok()) else { return };
+        let Some(info) = info(app, w, frame).and_then(|i| serde_json::to_string(&i).ok()) else { return };
         let sent = w.with_webview(move |pv| unsafe {
             use webview2_com::Microsoft::Web::WebView2::Win32::*;
             use windows_core::Interface;
@@ -589,7 +597,7 @@ pub fn picker_takeover(app: AppHandle, window: tauri::WebviewWindow, capture: u6
         };
         for (w, _) in &ready { let _ = w.show(); }
         let _ = window.set_focus();
-        uncover(capture, ready.into_iter().map(|(_, at)| at).collect());
+        uncover(&app, capture, ready.into_iter().map(|(_, at)| at).collect());
     }
     #[cfg(not(windows))]
     let _ = (app, window, capture);
@@ -597,11 +605,12 @@ pub fn picker_takeover(app: AppHandle, window: tauri::WebviewWindow, capture: u6
 
 /// The page's window needs a frame or two to reach the screen; until then the shutter keeps showing the same picture.
 #[cfg(windows)]
-fn uncover(capture: u64, at: Vec<(i32, i32)>) {
-    std::thread::spawn(move || {
+fn uncover(app: &AppHandle, capture: u64, at: Vec<(i32, i32)>) {
+    // (Counted from when the main thread has shown it, which may be busy.)
+    let _ = app.run_on_main_thread(move || { std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(60));
         for a in at { crate::shutter::hide(capture, a); }
-    });
+    }); });
 }
 
 /// The highlight colour the pages use, so the shutter matches ("#rrggbb").
@@ -636,15 +645,16 @@ fn current(w: &tauri::WebviewWindow, id: Option<u64>) -> bool {
 pub fn event(name: &str) -> String { if OVER.load(SeqCst) { format!("over-{name}") } else { name.to_string() } }
 
 fn start_over(app: &AppHandle, mode: Mode, run: u64) {
-    // The first picker has to be a page before a second one can go over it.
+    // The first picker has to be there, as pages, before a second one can go over it: a page still loading would open
+    // with the second one's picture.
     #[cfg(windows)]
-    if crate::shutter::any() {
-        crate::shutter::give_up();
-        let t = std::time::Instant::now();
-        while crate::shutter::any() {
-            if t.elapsed().as_secs() >= 3 { return; }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+    if crate::shutter::any() { crate::shutter::give_up(); }
+    let covered = || { #[cfg(windows)] { crate::shutter::any() } #[cfg(not(windows))] { false } };
+    let t = std::time::Instant::now();
+    while covered() || (DRAWN.load(SeqCst) as usize) < pickers(app).len() {
+        // (A page that crashed never comes; the others will do.)
+        if t.elapsed().as_secs() >= 3 { if covered() || !SHOWN.load(SeqCst) { return; } break; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let me = {
         let _l = LIFE.lock().unwrap();
@@ -777,8 +787,12 @@ pub fn picker_shown(app: AppHandle, window: tauri::WebviewWindow, capture: Optio
     // (A page that couldn't even read its number still shows its message.)
     let capture = capture.unwrap_or_else(|| if is_over(&window) { OVER_ID.load(SeqCst) } else { GEN.load(SeqCst) });
     if !OPEN.load(SeqCst) || !current(&window, Some(capture)) { return; }
-    if !SHOWN.swap(true, SeqCst) { if let Some(t) = STARTED.lock().unwrap().take() { log::info!("picker shown after {:?}", t.elapsed()); } }
-    REPAIRS.store(0, SeqCst);
+    // (Only the first picker's own pages count: a second one that shows says nothing about it.)
+    if !is_over(&window) {
+        DRAWN.fetch_add(1, SeqCst);
+        if !SHOWN.swap(true, SeqCst) { if let Some(t) = STARTED.lock().unwrap().take() { log::info!("picker shown after {:?}", t.elapsed()); } }
+        REPAIRS.store(0, SeqCst);
+    }
     #[cfg(windows)]
     if !is_over(&window) {
         let mut p = PAGES.lock().unwrap();
@@ -790,7 +804,9 @@ pub fn picker_shown(app: AppHandle, window: tauri::WebviewWindow, capture: Optio
             if !p.taken { return; }
             // The handover happened on another screen while this page was still getting ready.
             let _ = window.show();
-            uncover(p.capture, vec![at]);
+            // (Showing it took the keyboard from the page that carries on.)
+            if let Some(w) = p.given.as_ref().and_then(|l| app.get_webview_window(l)) { let _ = w.set_focus(); }
+            uncover(&app, p.capture, vec![at]);
             return;
         }
     }
@@ -820,13 +836,13 @@ fn present(app: &AppHandle, window: &tauri::WebviewWindow, capture: u64) {
 }
 
 #[tauri::command]
-pub fn picker_info(app: AppHandle, frame: usize) -> Option<PickerInfo> { info(&app, frame) }
+pub fn picker_info(app: AppHandle, window: tauri::WebviewWindow, frame: usize) -> Option<PickerInfo> { info(&app, &window, frame) }
 
-fn info(app: &AppHandle, frame: usize) -> Option<PickerInfo> {
+fn info(app: &AppHandle, w: &tauri::WebviewWindow, frame: usize) -> Option<PickerInfo> {
     let frames = state(app).frames.lock().unwrap();
     let f = frames.get(frame)?;
     Some(PickerInfo {
-        capture: if OVER.load(SeqCst) { OVER_ID.load(SeqCst) } else { GEN.load(SeqCst) },
+        capture: if is_over(w) { OVER_ID.load(SeqCst) } else { GEN.load(SeqCst) },
         frame, x: f.x, y: f.y, width: f.image.width(), height: f.image.height(),
         mode: *MODE.lock().unwrap(),
         windows: state(app).windows.lock().unwrap().clone(),
