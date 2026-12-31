@@ -52,8 +52,8 @@ enum Cmd {
     Record(bool),
     GiveUp,
     Hide(u64, (i32, i32)),
-    /// Answers once every window is gone.
-    HideAll(Option<mpsc::Sender<()>>),
+    /// The end of a capture; answers once none of its windows is left.
+    HideAll(u64, Option<mpsc::Sender<()>>),
     Release,
 }
 // The D3D11 device is free-threaded and its context multithread-protected; see `gpu` for sharing it with Direct2D.
@@ -138,19 +138,19 @@ pub fn hide(session: u64, at: (i32, i32)) {
     send(Cmd::Hide(session, at));
 }
 /// Ends capture `session`, if it's still the one being shown.
-pub fn end(session: u64) { if SESSION.load(SeqCst) == session { hide_all(); } }
-pub fn hide_all() { off(None); }
-/// The same, but waits until the windows are off the screen; false when they may not be.
-pub fn hide_all_wait() -> bool {
+pub fn end(session: u64) { off(session, None); }
+pub fn hide_all() { off(SESSION.load(SeqCst), None); }
+/// The same as `end`, but waits until the windows are off the screen; false when they may not be.
+pub fn end_wait(session: u64) -> bool {
     if !ON.load(SeqCst) || BROKEN.load(SeqCst) { return true; }
     let (tx, rx) = mpsc::channel();
-    off(Some(tx));
+    off(session, Some(tx));
     rx.recv_timeout(std::time::Duration::from_millis(500)).is_ok() && unsafe { DwmFlush() }.is_ok()
 }
-fn off(done: Option<mpsc::Sender<()>>) {
-    SESSION.store(0, SeqCst); // pictures still on their way are dropped
-    *SCREENS.lock().unwrap() = None;
-    send(Cmd::HideAll(done));
+fn off(session: u64, done: Option<mpsc::Sender<()>>) {
+    let _ = SESSION.compare_exchange(session, 0, SeqCst, SeqCst); // pictures still on their way are dropped
+    { let mut c = SCREENS.lock().unwrap(); if c.as_ref().is_some_and(|(of, _)| *of == session) { *c = None; } }
+    send(Cmd::HideAll(session, done));
 }
 pub fn release() { send(Cmd::Release); }
 
@@ -164,6 +164,7 @@ fn factory() -> Result<&'static ID2D1Factory1> {
 
 /// Direct3D calls on a device Direct2D also draws with: they take turns.
 pub fn gpu<T>(f: impl FnOnce() -> T) -> T {
+    if !ON.load(SeqCst) { return f(); }
     struct Leave(Option<ID2D1Multithread>);
     impl Drop for Leave { fn drop(&mut self) { if let Some(m) = &self.0 { unsafe { m.Leave(); } } } }
     let m = factory().ok().and_then(|x| x.cast::<ID2D1Multithread>().ok());
@@ -295,12 +296,14 @@ impl Ui {
                 if let Some(i) = i { let hwnd = self.screens[i].hwnd; self.input(hwnd, &|m| m.give_up()); }
             }
             Cmd::Hide(session, at) => if session == self.session { for s in self.screens.iter_mut().filter(|s| s.at == at) { s.hide(); } },
-            Cmd::HideAll(tell) => {
-                for s in &mut self.screens { s.hide(); }
-                (self.session, self.windows, self.hold) = (0, None, None);
+            Cmd::HideAll(session, tell) => {
+                if session == self.session {
+                    for s in &mut self.screens { s.hide(); }
+                    (self.session, self.windows, self.hold) = (0, None, None);
+                }
                 if let Some(t) = tell { let _ = t.send(()); }
             }
-            Cmd::Release => { self.screens.retain(|s| s.visible); if self.screens.is_empty() { self.d2d.clear(); } }
+            Cmd::Release => { self.screens.retain(|s| s.visible); self.d2d.retain(|(d, _)| self.screens.iter().any(|s| s.dev == *d)); }
         }
     }
 
@@ -326,8 +329,6 @@ impl Ui {
                 Some((_, x)) => x.clone(),
                 None => {
                     let x = factory()?.CreateDevice(&dev.cast::<IDXGIDevice>()?)?;
-                    // Devices no screen uses any more (capture.rs makes new ones after a failure) are let go.
-                    self.d2d.retain(|(d, _)| self.screens.iter().any(|s| s.dev == *d));
                     self.d2d.push((dev.clone(), x.clone()));
                     x
                 }

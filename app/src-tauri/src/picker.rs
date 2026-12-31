@@ -53,24 +53,33 @@ fn pickers(app: &AppHandle) -> Vec<tauri::WebviewWindow> {
 /// WebView2 to use little memory, and Grabbit hands back its own idle memory a few seconds later. With Settings →
 /// General → "Instant capture" off they're closed for good a minute after the last capture instead. (Shrinking them
 /// while hidden saved nothing and made every capture slower, so they keep their size.)
-pub fn close_pickers(app: &AppHandle) {
-    // Before OPEN: from then on a new capture can start, with a number of its own.
-    let was = GEN.fetch_add(1, SeqCst);
-    OPEN.store(false, SeqCst);
-    #[cfg(windows)]
-    crate::shutter::end(was);
-    #[cfg(windows)]
-    { PAGES.lock().unwrap().pending = None; }
-    for w in pickers(app) { let _ = w.hide(); awake(&w, false); let _ = w.emit_to(w.label(), "reset", ()); }
-    let gen = was + 1;
+pub fn close_pickers(app: &AppHandle) { close(app, GEN.load(SeqCst), true); }
+
+/// Ends capture `id`; false (and nothing happens) when it's over already. `clear`: its frames aren't needed any more.
+fn close(app: &AppHandle, id: u64, clear: bool) -> bool {
+    {
+        let _l = LIFE.lock().unwrap();
+        if GEN.compare_exchange(id, id + 1, SeqCst, SeqCst).is_err() { return false; }
+        OPEN.store(false, SeqCst);
+        #[cfg(windows)]
+        crate::shutter::end(id);
+        #[cfg(windows)]
+        { PAGES.lock().unwrap().pending = None; }
+        // (Under the lock, so this can't hide what a new capture has just shown. None of it waits for the main thread.)
+        for w in pickers(app) { let _ = w.hide(); awake(&w, false); let _ = w.emit_to(w.label(), "reset", ()); }
+        if clear { state(app).frames.lock().unwrap().clear(); }
+    }
+    let gen = id + 1;
     let app = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(3));
         if GEN.load(SeqCst) != gen || OPEN.load(SeqCst) { return; }
         trim_memory();
         std::thread::sleep(std::time::Duration::from_secs(57));
-        if GEN.load(SeqCst) == gen && !OPEN.load(SeqCst) && !state(&app).settings.lock().unwrap().instant_capture { drop_pickers(&app); }
+        if state(&app).settings.lock().unwrap().instant_capture { return; }
+        if reserve(|| GEN.load(SeqCst) == gen && !OPEN.load(SeqCst)) { drop_pickers(&app); STARTING.store(false, SeqCst); }
     });
+    true
 }
 
 /// Instant capture at start-up: the hidden pickers and the GPU capture are made ready, then idle memory is handed back.
@@ -96,6 +105,12 @@ fn trim_memory() {
 /// Every start and close bumps this: it numbers the captures, and whatever is left of an earlier one can tell it's
 /// over.
 static GEN: AtomicU64 = AtomicU64::new(0);
+/// Held while a capture starts, publishes what it has, or ends, so each of those happens wholly before or after the
+/// others. Never held across anything that waits for the main thread: that may be waiting for this.
+static LIFE: Mutex<()> = Mutex::new(());
+/// A page didn't answer: the next capture starts with new windows.
+#[cfg(windows)]
+static REBUILD: AtomicBool = AtomicBool::new(false);
 /// Picker windows get fresh labels each time they're made: a destroyed window's label stays taken until the event loop
 /// has run, so reusing it would fail.
 static EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -181,40 +196,67 @@ fn drop_misfits(app: &AppHandle, monitors: usize) {
 
 static STARTING: AtomicBool = AtomicBool::new(false);
 
+/// Keeps captures from starting, so the windows can be thrown away without taking a new capture's with them; the caller
+/// clears STARTING after. False when one is starting already, or `ok` says it's no longer wanted.
+fn reserve(ok: impl Fn() -> bool) -> bool {
+    let _l = LIFE.lock().unwrap();
+    if STARTING.load(SeqCst) || !ok() { return false; }
+    STARTING.store(true, SeqCst);
+    RUN.fetch_add(1, SeqCst);
+    true
+}
+
 /// Callable from anywhere: the work runs on its own thread, because building WebView2 windows from the main thread
 /// (tray, shortcut and single-instance callbacks) deadlocks on Windows.
 pub fn start(app: &AppHandle, mode: Mode) {
-    if STARTING.swap(true, SeqCst) { return; }
-    let run = RUN.fetch_add(1, SeqCst) + 1;
+    let run = {
+        let _l = LIFE.lock().unwrap();
+        if STARTING.swap(true, SeqCst) { return; }
+        RUN.fetch_add(1, SeqCst) + 1
+    };
     let a = app.clone();
     std::thread::spawn(move || {
-        start_now(&a, mode);
+        start_now(&a, mode, run);
         // (After the 8 s below this may be a newer capture's.)
+        let _l = LIFE.lock().unwrap();
         if RUN.load(SeqCst) == run { STARTING.store(false, SeqCst); }
     });
     // A capture that never comes back used to leave every later press doing nothing, with nothing in the log.
     let app = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(8));
-        if STARTING.load(SeqCst) && RUN.load(SeqCst) == run {
-            let at = *capture::STAGE.lock().unwrap();
-            log::error!("capture stuck for 8 s while {at}");
-            // Should it come back after all, it finds it's over.
-            GEN.fetch_add(1, SeqCst);
+        let layer = {
+            let _l = LIFE.lock().unwrap();
+            if !STARTING.load(SeqCst) || RUN.load(SeqCst) != run { return; }
             STARTING.store(false, SeqCst);
-            #[cfg(windows)]
-            crate::shutter::hide_all();
-            actions::notify(&app, &format!("Couldn't capture the screen: stuck while {at}."));
-        }
+            // Should it come back after all, it finds it's over.
+            RUN.fetch_add(1, SeqCst);
+            let layer = OVER.load(SeqCst);
+            if layer { OVER_ID.fetch_add(1, SeqCst); } else {
+                let _was = GEN.fetch_add(1, SeqCst);
+                #[cfg(windows)]
+                crate::shutter::end(_was);
+            }
+            layer
+        };
+        let at = *capture::STAGE.lock().unwrap();
+        log::error!("capture stuck for 8 s while {at}");
+        // The second picker didn't open: back to the first.
+        if layer { close_over(&app); restore(&app); }
+        actions::notify(&app, &format!("Couldn't capture the screen: stuck while {at}."));
     });
 }
 
 static RUN: AtomicU64 = AtomicU64::new(0);
 
-fn start_now(app: &AppHandle, mode: Mode) {
+fn start_now(app: &AppHandle, mode: Mode, run: u64) {
     if crate::record::is_recording(app) { crate::record::stop(app, true); return; }
-    if OPEN.load(SeqCst) { return start_over(app, mode); }
-    let me = GEN.fetch_add(1, SeqCst) + 1;
+    if OPEN.load(SeqCst) { return start_over(app, mode, run); }
+    let me = {
+        let _l = LIFE.lock().unwrap();
+        if RUN.load(SeqCst) != run { return; }
+        GEN.fetch_add(1, SeqCst) + 1
+    };
     let over = || GEN.load(SeqCst) != me;
     let started = std::time::Instant::now();
     *STARTED.lock().unwrap() = Some(started);
@@ -223,14 +265,27 @@ fn start_now(app: &AppHandle, mode: Mode) {
     // The picker windows are made (when they aren't there yet) while the screens are being captured.
     let monitors = app.available_monitors().map(|m| m.len()).unwrap_or(0);
     // Not left to `warm`: it takes the shutter's windows down too, which by then belong to this capture.
-    if mode != Mode::Screen { drop_misfits(app, monitors); }
+    if mode != Mode::Screen {
+        #[cfg(windows)]
+        if REBUILD.swap(false, SeqCst) { drop_pickers(app); }
+        drop_misfits(app, monitors);
+    }
     let builder = (mode != Mode::Screen && pickers(app).len() != monitors)
         .then(|| { let a = app.clone(); std::thread::spawn(move || warm(&a)) });
     let t0 = std::time::Instant::now();
     // The shutter shows each screen the moment it's captured; the pages get ready behind it.
     #[cfg(windows)]
     let shutter = (mode != Mode::Screen && std::env::var_os("GRABBIT_DEMO_FRAME").is_none() && state(app).settings.lock().unwrap().fast_picker && crate::shutter::available())
-        .then(|| { *PAGES.lock().unwrap() = Pages { capture: me, ..Default::default() }; crate::shutter::begin(me, mode == Mode::Record, started); me });
+        .then_some(me);
+    #[cfg(windows)]
+    if shutter.is_some() {
+        let _l = LIFE.lock().unwrap();
+        if over() { return; }
+        *PAGES.lock().unwrap() = Pages { capture: me, ..Default::default() };
+        // (The key may have been held long enough by now to make it a recording.)
+        let record = *MODE.lock().unwrap() == Mode::Record;
+        crate::shutter::begin(me, record, started);
+    }
     #[cfg(not(windows))]
     let shutter: Option<u64> = None;
     // The window list (for snapping) is read while the screens are grabbed.
@@ -244,13 +299,13 @@ fn start_now(app: &AppHandle, mode: Mode) {
         Ok(f) => f,
         Err(e) => {
             #[cfg(windows)]
-            crate::shutter::hide_all();
+            crate::shutter::end(me);
+            if over() { return; }
             return actions::notify(app, &format!("Couldn't capture the screen: {e:#}"));
         }
     };
     #[cfg(windows)]
     if shutter.is_some() && crate::shutter::cancelled() { return; }
-    if over() { return; }
     let t1 = t0.elapsed();
     capture::stage("listing windows");
     if let Some(w) = windows {
@@ -260,11 +315,16 @@ fn start_now(app: &AppHandle, mode: Mode) {
             if let Some(s) = shutter { crate::shutter::windows(s, vec![]); }
             vec![]
         });
+        let _l = LIFE.lock().unwrap();
         if over() { return; }
         *state(app).windows.lock().unwrap() = w;
     }
     log::info!("picker: frames {t1:?}, windows {:?}", t0.elapsed() - t1);
-    *state(app).frames.lock().unwrap() = frames;
+    {
+        let _l = LIFE.lock().unwrap();
+        if over() { return; }
+        *state(app).frames.lock().unwrap() = frames;
+    }
 
     if mode == Mode::Screen {
         let cur = app.cursor_position().unwrap_or_default();
@@ -284,16 +344,21 @@ fn start_now(app: &AppHandle, mode: Mode) {
     if let Some(b) = builder { let _ = b.join(); }
     let monitors = app.available_monitors().unwrap_or_default();
     if pickers(app).len() != monitors.len() { warm(app); }
-    if over() { return; }
     let origins: Vec<(i32, i32)> = state(app).frames.lock().unwrap().iter().map(|f| (f.x, f.y)).collect();
-    OPEN.store(true, SeqCst);
-    SHOWN.store(false, SeqCst);
+    {
+        let _l = LIFE.lock().unwrap();
+        if over() { return; }
+        OPEN.store(true, SeqCst);
+        SHOWN.store(false, SeqCst);
+    }
     let e = EPOCH.load(SeqCst);
     for (i, m) in monitors.iter().enumerate() {
         let pos = m.position();
         let frame = origins.iter().position(|&(x, y)| x == pos.x && y == pos.y).unwrap_or(i.min(origins.len().saturating_sub(1)));
         if let Some(w) = app.get_webview_window(&format!("picker-{e}-{i}")) {
             cover(&w, m);
+            let _l = LIFE.lock().unwrap();
+            if over() { return; }
             #[cfg(windows)]
             PAGES.lock().unwrap().at.insert(w.label().to_string(), (pos.x, pos.y));
             let mut r = READY.lock().unwrap();
@@ -303,7 +368,8 @@ fn start_now(app: &AppHandle, mode: Mode) {
     }
     // Esc in the shutter while the pages were being opened.
     #[cfg(windows)]
-    if shutter.is_some() && (crate::shutter::cancelled() || over()) { close_pickers(app); state(app).frames.lock().unwrap().clear(); return; }
+    if shutter.is_some() && crate::shutter::cancelled() { close(app, me, true); return; }
+    if over() { return; }
     // macOS suspends pages in hidden windows, so the page may never get to say it's drawn: show the windows anyway.
     #[cfg(target_os = "macos")]
     {
@@ -322,10 +388,11 @@ fn start_now(app: &AppHandle, mode: Mode) {
     let (app, mode, gen) = (app.clone(), mode, me);
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(6));
-        if GEN.load(SeqCst) == gen && OPEN.load(SeqCst) && !SHOWN.load(SeqCst) {
+        if reserve(|| GEN.load(SeqCst) == gen && OPEN.load(SeqCst) && !SHOWN.load(SeqCst)) {
             log::warn!("picker didn't show in 6 s; rebuilding the picker windows");
             OPEN.store(false, SeqCst);
             drop_pickers(&app);
+            STARTING.store(false, SeqCst);
             if REPAIRS.fetch_add(1, SeqCst) == 0 { start(&app, mode); }
             else { REPAIRS.store(0, SeqCst); actions::notify(&app, "The capture screen didn't open. Try again; if it keeps happening, restart Grabbit."); }
         }
@@ -454,6 +521,7 @@ pub fn listen_to_shutter(app: &AppHandle) {
                 std::thread::sleep(std::time::Duration::from_secs(4));
                 if GEN.load(SeqCst) != capture || !crate::shutter::any() { return; }
                 log::warn!("a picker page didn't take over from the shutter in 4 s");
+                REBUILD.store(true, SeqCst);
                 crate::shutter::end(capture);
                 if !PAGES.lock().unwrap().taken { show_drawn(&app); }
             });
@@ -462,14 +530,14 @@ pub fn listen_to_shutter(app: &AppHandle) {
             let mut p = PAGES.lock().unwrap();
             if let Some((_, h)) = &mut p.pending {
                 // Esc twice with no page to give it to: out of here.
-                if k.key == "Escape" && h.keys.iter().any(|x| x.key == "Escape") { drop(p); close_pickers(&app); state(&app).frames.lock().unwrap().clear(); return; }
+                if k.key == "Escape" && h.keys.iter().any(|x| x.key == "Escape") { drop(p); close(&app, capture, true); return; }
                 h.keys.push(k);
             }
             else if let Some(l) = &p.given { let _ = app.emit_to(l, "handoff-key", k); }
         }
-        Event::Cancel => { close_pickers(&app); state(&app).frames.lock().unwrap().clear(); }
-        // Pages still to come show themselves.
-        Event::Failed => { PAGES.lock().unwrap().pending = None; show_drawn(&app); }
+        Event::Cancel => { close(&app, capture, true); }
+        // Pages still to come show themselves. (What was picked already still goes to its page.)
+        Event::Failed => show_drawn(&app),
     } });
 }
 
@@ -522,17 +590,23 @@ pub fn picker_accent(colour: String) {
 // carries on, so a recording started from the second one films what you do next in the first.
 
 static OVER: AtomicBool = AtomicBool::new(false);
-/// The first picker's frames, windows and mode while the second one is up.
-static STASH: Mutex<Option<(Vec<capture::Frame>, Vec<capture::WinInfo>, Mode)>> = Mutex::new(None);
+/// Numbers the second pickers, well away from the captures' own numbers.
+static OVER_ID: AtomicU64 = AtomicU64::new(1 << 40);
+/// The first picker's frames, windows, mode and number while the second one is up.
+static STASH: Mutex<Option<(Vec<capture::Frame>, Vec<capture::WinInfo>, Mode, u64)>> = Mutex::new(None);
 
 fn overs(app: &AppHandle) -> Vec<tauri::WebviewWindow> {
     app.webview_windows().into_iter().filter(|(l, _)| l.starts_with("over-")).map(|(_, w)| w).collect()
 }
 fn is_over(w: &tauri::WebviewWindow) -> bool { w.label().starts_with("over-") }
+/// Whether a page's answer is about what's open now. (Without a number it's taken at its word.)
+fn current(w: &tauri::WebviewWindow, id: Option<u64>) -> bool {
+    if is_over(w) { OVER.load(SeqCst) && id.is_none_or(|i| i == OVER_ID.load(SeqCst)) } else { id.is_none_or(|i| i == GEN.load(SeqCst)) }
+}
 /// Events for the picker pages go to the top layer only: the second picker's carry an "over-" prefix.
 pub fn event(name: &str) -> String { if OVER.load(SeqCst) { format!("over-{name}") } else { name.to_string() } }
 
-fn start_over(app: &AppHandle, mode: Mode) {
+fn start_over(app: &AppHandle, mode: Mode, run: u64) {
     // The first picker has to be a page before a second one can go over it.
     #[cfg(windows)]
     if crate::shutter::any() {
@@ -542,17 +616,29 @@ fn start_over(app: &AppHandle, mode: Mode) {
             if t.elapsed().as_secs() >= 3 { return; }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        if !OPEN.load(SeqCst) { return; }
     }
-    if OVER.swap(true, SeqCst) { return; }
+    let me = {
+        let _l = LIFE.lock().unwrap();
+        if RUN.load(SeqCst) != run || !OPEN.load(SeqCst) || OVER.swap(true, SeqCst) { return; }
+        OVER_ID.fetch_add(1, SeqCst) + 1
+    };
+    let gone = || !OVER.load(SeqCst) || OVER_ID.load(SeqCst) != me;
     let frames = match capture::freeze_all() {
         Ok(f) => f,
-        Err(e) => { OVER.store(false, SeqCst); return actions::notify(app, &format!("Couldn't capture the screen: {e}")); }
+        Err(e) => {
+            { let _l = LIFE.lock().unwrap(); if gone() { return; } OVER.store(false, SeqCst); }
+            return actions::notify(app, &format!("Couldn't capture the screen: {e}"));
+        }
     };
     let st = state(app);
-    let old = (std::mem::replace(&mut *st.frames.lock().unwrap(), frames), std::mem::replace(&mut *st.windows.lock().unwrap(), capture::windows()), *MODE.lock().unwrap());
-    *STASH.lock().unwrap() = Some(old);
-    *MODE.lock().unwrap() = mode;
+    let windows = capture::windows();
+    {
+        let _l = LIFE.lock().unwrap();
+        if gone() { return; }
+        let old = (std::mem::replace(&mut *st.frames.lock().unwrap(), frames), std::mem::replace(&mut *st.windows.lock().unwrap(), windows), *MODE.lock().unwrap(), GEN.load(SeqCst));
+        *STASH.lock().unwrap() = Some(old);
+        *MODE.lock().unwrap() = mode;
+    }
     if mode == Mode::Screen {
         let r = state(app).frames.lock().unwrap().first().map(|f| (f.x, f.y, f.image.width(), f.image.height()));
         let app = app.clone();
@@ -576,10 +662,20 @@ fn start_over(app: &AppHandle, mode: Mode) {
         cover(&w, m);
         let pos = m.position();
         let frame = origins.iter().position(|&(x, y)| x == pos.x && y == pos.y).unwrap_or(i.min(origins.len().saturating_sub(1)));
+        let _l = LIFE.lock().unwrap();
+        if gone() { return; }
         let mut r = READY.lock().unwrap();
         if r.0.iter().any(|l| l == w.label()) { send_frame(app, &w, frame); }
         else { r.1.retain(|(l, _)| l != w.label()); r.1.push((w.label().to_string(), frame)); }
     }
+}
+
+/// Ends the second picker `id` says it is; false when that one is over already.
+fn claim_over(w: &tauri::WebviewWindow, id: Option<u64>) -> bool {
+    let _l = LIFE.lock().unwrap();
+    let ok = current(w, id);
+    if ok { OVER_ID.fetch_add(1, SeqCst); }
+    ok
 }
 
 fn close_over(app: &AppHandle) {
@@ -588,13 +684,17 @@ fn close_over(app: &AppHandle) {
 
 /// The first picker's frame, windows and mode come back, and it has the keyboard again.
 fn restore(app: &AppHandle) {
-    if let Some((frames, windows, mode)) = STASH.lock().unwrap().take() {
-        let st = state(app);
-        *st.frames.lock().unwrap() = frames;
-        *st.windows.lock().unwrap() = windows;
-        *MODE.lock().unwrap() = mode;
+    {
+        let _l = LIFE.lock().unwrap();
+        // (Not when the first one was closed meanwhile: what's there now is a newer capture's.)
+        if let Some((frames, windows, mode, _)) = STASH.lock().unwrap().take().filter(|s| s.3 == GEN.load(SeqCst)) {
+            let st = state(app);
+            *st.frames.lock().unwrap() = frames;
+            *st.windows.lock().unwrap() = windows;
+            *MODE.lock().unwrap() = mode;
+        }
+        OVER.store(false, SeqCst);
     }
-    OVER.store(false, SeqCst);
     let cur = app.cursor_position().unwrap_or_default();
     for w in pickers(app) {
         if let (Ok(p), Ok(s)) = (w.outer_position(), w.outer_size()) {
@@ -605,6 +705,8 @@ fn restore(app: &AppHandle) {
 
 /// Shift+capture key: the same rectangle as last time, straight to the default action.
 pub fn repeat_last(app: &AppHandle) {
+    // It would take a picture of the picker, and the picker's own frames with it.
+    if OPEN.load(SeqCst) || STARTING.load(SeqCst) { return; }
     let Some((x, y, width, height)) = *state(app).last_rect.lock().unwrap() else { return start(app, Mode::Pick) };
     match capture::freeze_all() {
         Ok(f) => *state(app).frames.lock().unwrap() = f,
@@ -630,7 +732,7 @@ fn activate(app: &AppHandle) {
 /// The page has drawn its new frame: show it, and give the window under the mouse the keyboard.
 #[tauri::command]
 pub fn picker_shown(app: AppHandle, window: tauri::WebviewWindow, capture: Option<u64>) {
-    if !OPEN.load(SeqCst) || capture.is_some_and(|c| c != GEN.load(SeqCst)) { return; }
+    if !OPEN.load(SeqCst) || !current(&window, capture) { return; }
     if !SHOWN.swap(true, SeqCst) { if let Some(t) = STARTED.lock().unwrap().take() { log::info!("picker shown after {:?}", t.elapsed()); } }
     REPAIRS.store(0, SeqCst);
     #[cfg(windows)]
@@ -638,8 +740,10 @@ pub fn picker_shown(app: AppHandle, window: tauri::WebviewWindow, capture: Optio
         let mut p = PAGES.lock().unwrap();
         p.drawn.insert(window.label().to_string());
         let at = p.at.get(window.label()).copied();
+        // (What was picked on this screen goes to its page, even if the shutter had to go meanwhile.)
+        if !p.taken && at.is_some() && p.pending.as_ref().map(|(a, _)| *a) == at { p.pass(&app); return; }
         if let Some(at) = at.filter(|a| crate::shutter::covers(*a)) {
-            if !p.taken { p.pass(&app); return; }
+            if !p.taken { return; }
             // The handover happened on another screen while this page was still getting ready.
             let _ = window.show();
             uncover(p.capture, vec![at]);
@@ -669,7 +773,7 @@ fn info(app: &AppHandle, frame: usize) -> Option<PickerInfo> {
     let frames = state(app).frames.lock().unwrap();
     let f = frames.get(frame)?;
     Some(PickerInfo {
-        capture: GEN.load(SeqCst),
+        capture: if OVER.load(SeqCst) { OVER_ID.load(SeqCst) } else { GEN.load(SeqCst) },
         frame, x: f.x, y: f.y, width: f.image.width(), height: f.image.height(),
         mode: *MODE.lock().unwrap(),
         windows: state(app).windows.lock().unwrap().clone(),
@@ -679,9 +783,10 @@ fn info(app: &AppHandle, frame: usize) -> Option<PickerInfo> {
 }
 
 #[tauri::command]
-pub async fn picked(app: AppHandle, window: tauri::WebviewWindow, pick: Picked) -> Result<(), String> {
+pub async fn picked(app: AppHandle, window: tauri::WebviewWindow, pick: Picked, capture: u64) -> Result<(), String> {
     let over = is_over(&window);
-    if over { close_over(&app) } else { close_pickers(&app) }
+    // Too late: that capture is over, and the frames here are another one's.
+    if over { if !claim_over(&window, Some(capture)) { return Ok(()); } close_over(&app) } else if !close(&app, capture, false) { return Ok(()); }
     let mut pick = pick;
     if *MODE.lock().unwrap() == Mode::Record && pick.action == "default" { pick.action = "record".into(); }
     actions::run(&app, pick).await;
@@ -690,8 +795,7 @@ pub async fn picked(app: AppHandle, window: tauri::WebviewWindow, pick: Picked) 
 }
 
 #[tauri::command]
-pub fn picker_cancel(app: AppHandle, window: tauri::WebviewWindow) {
-    if is_over(&window) { close_over(&app); restore(&app); return; }
-    close_pickers(&app);
-    state(&app).frames.lock().unwrap().clear();
+pub fn picker_cancel(app: AppHandle, window: tauri::WebviewWindow, capture: Option<u64>) {
+    if is_over(&window) { if claim_over(&window, capture) { close_over(&app); restore(&app); } return; }
+    close(&app, capture.unwrap_or_else(|| GEN.load(SeqCst)), true);
 }

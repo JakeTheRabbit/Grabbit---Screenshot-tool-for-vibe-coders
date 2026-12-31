@@ -10,17 +10,16 @@ pub fn notify(app: &AppHandle, text: &str) {
     quick_show(app, None, text);
 }
 
-fn grab(st: &AppState, p: &Picked) -> anyhow::Result<RgbaImage> {
+fn grab(st: &AppState, frames: &[capture::Frame], p: &Picked) -> anyhow::Result<RgbaImage> {
     if !p.extra.is_empty() {
-        let frames = st.frames.lock().unwrap();
         let parts: Vec<(RgbaImage, i32, i32)> = p.extra.iter().chain(std::iter::once(&(p.x, p.y, p.width, p.height)))
-            .map(|&(x, y, w, h)| (capture::crop(&frames, x, y, w, h), x, y)).collect();
+            .map(|&(x, y, w, h)| (capture::crop(frames, x, y, w, h), x, y)).collect();
         return Ok(capture::combine(&parts, p.layout.as_deref().unwrap_or("row")));
     }
     let all = st.windows.lock().unwrap().clone();
     let img = match p.windows.as_slice() {
-        [] => capture::crop(&st.frames.lock().unwrap(), p.x, p.y, p.width, p.height),
-        [id] => capture::capture_window(*id).or_else(|_| Ok::<_, anyhow::Error>(capture::crop(&st.frames.lock().unwrap(), p.x, p.y, p.width, p.height)))?,
+        [] => capture::crop(frames, p.x, p.y, p.width, p.height),
+        [id] => capture::capture_window(*id).or_else(|_| Ok::<_, anyhow::Error>(capture::crop(frames, p.x, p.y, p.width, p.height)))?,
         ids => capture::compose_windows(ids, &all)?,
     };
     Ok(img)
@@ -29,13 +28,10 @@ fn grab(st: &AppState, p: &Picked) -> anyhow::Result<RgbaImage> {
 /// A multi-area capture with the areas kept apart: Mark up opens one tab each, Save saves each to the Grabbit folder,
 /// and the copy actions put every picture on the clipboard as files (the first also as pixels). The bar's other
 /// actions join the areas side by side instead (see run_inner).
-fn separate(app: &AppHandle, st: &AppState, p: &Picked) -> anyhow::Result<()> {
-    let imgs: Vec<RgbaImage> = {
-        let frames = st.frames.lock().unwrap();
-        p.extra.iter().chain(std::iter::once(&(p.x, p.y, p.width, p.height))).map(|&(x, y, w, h)| capture::crop(&frames, x, y, w, h)).collect()
-    };
+fn separate(app: &AppHandle, st: &AppState, frames: Vec<capture::Frame>, p: &Picked) -> anyhow::Result<()> {
+    let imgs: Vec<RgbaImage> = p.extra.iter().chain(std::iter::once(&(p.x, p.y, p.width, p.height))).map(|&(x, y, w, h)| capture::crop(&frames, x, y, w, h)).collect();
     *st.last_rect.lock().unwrap() = Some((p.x, p.y, p.width, p.height));
-    st.frames.lock().unwrap().clear();
+    drop(frames);
     let s = st.settings.lock().unwrap().clone();
     let stamp = export::stamp_name("Grabbit");
     let names: Vec<String> = (1..=imgs.len()).map(|i| format!("{stamp} ({i})")).collect();
@@ -70,20 +66,22 @@ pub async fn run(app: &AppHandle, p: Picked) {
 
 async fn run_inner(app: &AppHandle, p: Picked) -> anyhow::Result<()> {
     let st = state(app);
+    // They go with this action: the next capture may bring its own before it's done.
+    let frames = std::mem::take(&mut *st.frames.lock().unwrap());
     if p.action == "record" {
-        st.frames.lock().unwrap().clear();
+        drop(frames);
         return record::start(app, (p.x, p.y, p.width, p.height));
     }
     if p.action == "scroll" {
-        st.frames.lock().unwrap().clear();
+        drop(frames);
         *st.last_rect.lock().unwrap() = Some((p.x, p.y, p.width, p.height));
         crate::scroll::start(app, (p.x, p.y, p.width, p.height));
         return Ok(());
     }
     if p.layout.as_deref() == Some("separate") && !p.extra.is_empty() && matches!(p.action.as_str(), "default" | "copy" | "reduced" | "chat" | "edit" | "save") {
-        return separate(app, st, &p);
+        return separate(app, st, frames, &p);
     }
-    let mut img = grab(&st, &p)?;
+    let mut img = grab(st, &frames, &p)?;
     if crate::batch::narrating() {
         let title = match p.windows.as_slice() { [id] => st.windows.lock().unwrap().iter().find(|w| w.id == *id).map(|w| w.title.clone()).unwrap_or_default(), _ => String::new() };
         crate::batch::add_capture(app, &img, &title);
@@ -100,9 +98,9 @@ async fn run_inner(app: &AppHandle, p: Picked) -> anyhow::Result<()> {
         a => a,
     };
     if s.keep_full_screen && s.auto_save && !action.starts_with("ocr") && action != "qr" {
-        crate::history::keep_full_screen(&s, &st.frames.lock().unwrap(), (p.x, p.y, p.width, p.height), &name);
+        crate::history::keep_full_screen(&s, &frames, (p.x, p.y, p.width, p.height), &name);
     }
-    st.frames.lock().unwrap().clear();
+    drop(frames);
     match action {
         "copy" | "reduced" | "chat" | "path" | "pin" | "share" => {
             let out = mark::apply(&s, &img, id);

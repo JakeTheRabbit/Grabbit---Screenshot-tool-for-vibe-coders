@@ -69,7 +69,7 @@ pub fn freeze_shown(shutter: Option<u64>) -> Result<Vec<Frame>> {
     }
     // GDI would see the shutter's windows.
     #[cfg(windows)]
-    if shutter.is_some() { anyhow::ensure!(crate::shutter::hide_all_wait(), "the graphics driver isn't answering"); }
+    if let Some(s) = shutter { anyhow::ensure!(crate::shutter::end_wait(s), "the graphics driver isn't answering"); }
     stage("capturing with GDI");
     // xcap's Monitor can't cross threads, so each thread looks its monitor up again.
     std::thread::scope(|sc| {
@@ -153,7 +153,11 @@ mod dxgi {
 
     pub fn freeze(monitors: usize, shutter: Option<u64>) -> Result<Vec<Frame>> {
         let mut cache = GPUS.lock().unwrap();
-        if cache.iter().map(|g| g.outputs.len()).sum::<usize>() != monitors { *cache = gpus()?; }
+        if cache.iter().map(|g| g.outputs.len()).sum::<usize>() != monitors {
+            *cache = gpus()?;
+            // Its windows belong to the old devices, or to screens that are gone.
+            crate::shutter::release();
+        }
         // The driver takes one screen at a time, so the one being looked at goes first.
         let mut order: Vec<(&Gpu, &IDXGIOutput1, Option<(RECT, f32)>)> = cache.iter().flat_map(|g| g.outputs.iter().map(move |o| (g, o, place(o)))).collect();
         if shutter.is_some() {
@@ -181,7 +185,7 @@ mod dxgi {
                     log::warn!("fast capture of the screen at {at:?} failed ({e:#}); using GDI for it");
                     if !e.to_string().contains("no desktop frame") { cache.clear(); }
                     // The shutter may be showing already, and GDI would capture it. (The pages show themselves then.)
-                    if shutter.is_some() { anyhow::ensure!(crate::shutter::hide_all_wait(), "the graphics driver isn't answering"); }
+                    if let Some(s) = shutter { anyhow::ensure!(crate::shutter::end_wait(s), "the graphics driver isn't answering"); }
                     let (x, y) = at.context("screen gone")?;
                     let m = xcap::Monitor::all()?.into_iter().find(|m| m.x().ok() == Some(x) && m.y().ok() == Some(y)).context("screen gone")?;
                     frames.push(Frame { x, y, scale: m.scale_factor().unwrap_or(1.0), image: m.capture_image()? });

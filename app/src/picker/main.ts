@@ -44,6 +44,8 @@ const sizeTag = document.getElementById("size")!;
 const hint = document.getElementById("hint")!;
 
 let info!: Info;
+/** Goes up whenever the page opens or closes, so work that took a while can tell its capture is over. */
+let opened = 0;
 let k = 1; // physical pixels per CSS pixel
 let img: ImageBitmap | null = null;
 let raw: Uint8ClampedArray<ArrayBuffer> | null = null; // the frame's RGBA pixels, for colour reads
@@ -81,12 +83,18 @@ function winAt(x: number, y: number) {
 
 /** `given`: the frame and its details already here (Windows posts them in shared memory); otherwise they're fetched. */
 async function start(given?: { info: Info; buf: ArrayBuffer }) {
-  info = given?.info ?? (await invoke<Info>("picker_info", { frame: frameIdx }))!;
-  if (!info) return;
+  const mine = opened;
+  const i = given?.info ?? (await invoke<Info>("picker_info", { frame: frameIdx }))!;
+  if (!i || mine !== opened) return;
+  info = i;
   k = info.width / innerWidth;
   const buf = given?.buf ?? await (await fetch(convertFileSrc(`frame/${frameIdx}`, "grabbit"))).arrayBuffer();
-  raw = new Uint8ClampedArray(buf);
-  img = await createImageBitmap(new ImageData(raw, info.width, info.height));
+  if (mine !== opened) return;
+  const pixels = new Uint8ClampedArray(buf);
+  const bitmap = await createImageBitmap(new ImageData(pixels, i.width, i.height));
+  // Closed meanwhile, and perhaps another capture opened: this picture isn't its.
+  if (mine !== opened) { bitmap.close(); return; }
+  raw = pixels; img = bitmap;
   resize();
   if (info.mode === "Record") hint.innerHTML = REC_HINT;
   document.body.classList.add("ready");
@@ -245,7 +253,9 @@ async function showBar() {
   moreSlots = rec ? [] : MORE.map(itemSlot);
   moreOpen = false;
   if (rec) {
+    const mine = opened;
     const s = await invoke<{ record_microphone: boolean; record_system_audio: boolean }>("get_settings");
+    if (mine !== opened) return;
     for (const [key, ic, label] of [["record_system_audio", "sound", "System sound"], ["record_microphone", "mic", "Microphone"]] as const) {
       const tip = (on: unknown) => `${label} is ${on ? "ON" : "OFF"} for the recording. Click to turn it ${on ? "off" : "on"}.`;
       const t: Slot = slot(`${label}: ${s[key] ? "on" : "off"}`, ic, tip(s[key]), async () => {
@@ -347,14 +357,16 @@ function placeBar() {
   bar.style.left = `${x}px`; bar.style.top = `${y}px`;
 }
 
+const cancel = () => invoke("picker_cancel", { capture: info?.capture });
+
 async function act(id: string) {
-  if (id === "batch") { await invoke("picker_cancel"); await invoke("batch_start"); return; }
+  if (id === "batch") { await cancel(); await invoke("batch_start"); return; }
   if (id === "add") {
     if (sel && keptP.length < MAX_AREAS - 1) keepSel();
     return;
   }
   if (id.startsWith("delay")) { await invoke("picker_delay", { secs: Number(id.slice(5)) }); return; }
-  if (id === "folder" || id === "history") { await invoke("picker_cancel"); await invoke(id === "folder" ? "open_captures_folder" : "open_history", {}); return; }
+  if (id === "folder" || id === "history") { await cancel(); await invoke(id === "folder" ? "open_captures_folder" : "open_history", {}); return; }
   // Finishing a multi-area capture with nothing selected: the last kept area is the current one.
   if (!sel && keptP.length) { sel = toLocal(keptP.pop()!); fromWindow = null; }
   const target: R | null = sel ?? (hoverWin ? clampR(local(hoverWin)) : null);
@@ -362,8 +374,10 @@ async function act(id: string) {
   const ids = sel ? (fromWindow ?? []) : hoverWin ? [hoverWin.id] : [];
   const r = phys(target ?? clampR(local(info.windows.find((w) => w.id === picked[0])!)));
   document.body.classList.add("leaving");
+  const mine = opened, { capture } = info;
   await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-  await invoke("picked", { pick: { action: id, ...r, windows: keptP.length ? [] : ids, size: keptP.length ? null : preset.size ?? null, extra: keptP, layout } });
+  if (mine !== opened) return;
+  await invoke("picked", { capture, pick: { action: id, ...r, windows: keptP.length ? [] : ids, size: keptP.length ? null : preset.size ?? null, extra: keptP, layout } });
 }
 
 /** The current area joins the kept ones, and every screen's picker hears about it. */
@@ -446,9 +460,9 @@ function cursorFor(x: number, y: number) {
 }
 
 canvas.addEventListener("pointerdown", (e) => {
-  if (failed() && e.button === 2) { void invoke("picker_cancel"); return; }
+  if (failed() && e.button === 2) { void cancel(); return; }
   if (!live()) return;
-  if (e.button === 2) { if (sel) select(null); else void invoke("picker_cancel"); return; }
+  if (e.button === 2) { if (sel) select(null); else void cancel(); return; }
   if (e.button !== 0) return;
   canvas.setPointerCapture(e.pointerId);
   setMore(false);
@@ -517,7 +531,7 @@ function quickAction(e: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean;
 // ---- keys ----
 
 addEventListener("keydown", (e) => {
-  if (failed() && e.key === "Escape") { void invoke("picker_cancel"); return; }
+  if (failed() && e.key === "Escape") { void cancel(); return; }
   if (!live()) return;
   const mod = e.ctrlKey || e.metaKey;
   const key = e.key.toLowerCase();
@@ -529,7 +543,7 @@ addEventListener("keydown", (e) => {
     else if (keptP.length) showKeptHint(); else hint.hidden = true;
     draw(); return;
   }
-  if (e.key === "Escape") { if (sel || picked.length) { picked = []; select(null); } else void invoke("picker_cancel"); return; }
+  if (e.key === "Escape") { if (sel || picked.length) { picked = []; select(null); } else void cancel(); return; }
   if (e.key.startsWith("Arrow") && sel) {
     const s = e.shiftKey ? 10 : 1, r = { ...sel };
     const grow = e.altKey;
@@ -570,6 +584,7 @@ canvas.addEventListener("pointerleave", () => { mouse = { x: -1, y: -1 }; draw()
 addEventListener("contextmenu", (e) => e.preventDefault());
 // The window stays loaded between captures; "open" brings a fresh frame, "reset" clears it for next time.
 function reset() {
+  opened++;
   // A closed picker stays loaded for speed, but lets go of its copies of the screen (a 4K frame is ~33 MB each).
   img?.close(); img = null; raw = null;
   if (shared) { webview?.releaseBuffer(shared); shared = null; }
@@ -600,7 +615,8 @@ function open(frame: number, given?: { info: Info; buf: ArrayBuffer }) {
   reset();
   frameIdx = frame;
   if (given) shared = given.buf;
-  start(given).catch((err) => { document.body.classList.add("ready"); hint.hidden = false; hint.textContent = "Couldn't open the picker: " + err + " · Esc closes it"; void invoke("picker_shown", { capture: info?.capture }); });
+  const mine = opened;
+  start(given).catch((err) => { if (mine !== opened) return; document.body.classList.add("ready"); hint.hidden = false; hint.textContent = "Couldn't open the picker: " + err + " · Esc closes it"; void invoke("picker_shown", { capture: info?.capture }); });
 }
 // Windows are made when a capture starts, so a new one may load after its "open" was sent: once listening, it asks.
 void me.listen<number>("open", (e) => open(e.payload)).then(() => invoke<number | null>("picker_pending")).then((f) => { if (f != null) open(f); });
@@ -615,6 +631,7 @@ const typed = (e: Key) => dispatchEvent(new KeyboardEvent("keydown", { key: e.ke
 void me.listen<Handoff>("handoff", ({ payload: h }) => {
   if (h.capture !== info?.capture) return;
   if (live()) carryOn(h);
+  else if (h.keys.some((x) => x.key === "Escape")) { void cancel(); return; }
   // Once this is painted the window can cover the native one. (A hidden window may not paint, so a timer stands in.)
   let told = false;
   const tell = () => { if (!told) { told = true; void invoke("picker_takeover", { capture: h.capture }); } };

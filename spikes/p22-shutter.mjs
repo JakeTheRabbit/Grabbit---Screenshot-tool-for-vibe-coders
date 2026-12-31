@@ -85,7 +85,7 @@ const targets = async () => { try { return await (await fetch(`http://127.0.0.1:
 async function ev(t, expression) {
   const ws = new WebSocket(t.webSocketDebuggerUrl);
   await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
-  const v = await new Promise((r) => { ws.onmessage = (e) => r(JSON.parse(e.data)); ws.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression, awaitPromise: true, returnByValue: true } })); });
+  const v = await new Promise((r, j) => { setTimeout(() => j(new Error("the page doesn't answer")), 3000); ws.onmessage = (e) => r(JSON.parse(e.data)); ws.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression, awaitPromise: true, returnByValue: true } })); });
   ws.close();
   if (v.result?.exceptionDetails) throw new Error(v.result.exceptionDetails.exception?.description ?? "page error");
   return v.result?.result?.value;
@@ -94,6 +94,7 @@ const STATE = `(() => { const q = (i) => document.getElementById(i); return { la
 /** Pages still loading are left out. */
 async function pages() { return (await Promise.all((await targets()).filter((t) => t.url.includes("picker.html")).map((t) => ev(t, STATE).then((s) => ({ t, ...s }), () => null)))).filter(Boolean); }
 
+const number = (t) => ev(t, `window.__TAURI_INTERNALS__.invoke("picker_info", { frame: 0 }).then((i) => i?.capture)`);
 /** Without the pages of a capture over a capture. */
 const basePages = async () => (await pages()).filter((x) => x.label.startsWith("picker-"));
 
@@ -260,7 +261,7 @@ async function test() {
 
   // Quick, repeated use leaves nothing on screen.
   let shown = 0;
-  for (let i = 0; i < 6; i++) { run("capture"); const x = await waitFor(() => shutters()[0]); if (x) shown++; await sleep(i * 40); if (x) post(x, KEY, ESC); await gone(); await sleep(200); }
+  for (let i = 0; i < 6; i++) { run("capture"); const x = await waitFor(() => shutters()[0]); await sleep(i * 40); if (x) post(x, KEY, ESC); if (x && await gone()) shown++; await sleep(200); }
   await sleep(600);
   check("six quick cancels: each showed, nothing is left", shown === 6 && !shutters().length && !pagesUp().length, shown);
 
@@ -270,26 +271,46 @@ async function test() {
     s = await capture();
     drag(s[0], 300, 300, 600, 500);
     const pg = await waitFor(async () => pagesUp().length === screens && (await pages()).find((x) => x.bar));
+    const old = pg && await number(pg.t);
     if (pg) await ev(pg.t, "window.__TAURI_INTERNALS__.invoke('picker_cancel')");
     run("capture");
-    await waitFor(() => shutters().length === screens);
+    await waitFor(async () => shutters().length === screens && (await basePages()).every((x) => x.ready));
     await sleep(300);
-    if (shutters().length === screens) kept++;
+    // Answers that come late from the first one: they must do nothing to the second.
+    if (pg) await ev(pg.t, `Promise.all(["picker_cancel", "picker_shown", "picker_takeover"].map((c) => window.__TAURI_INTERNALS__.invoke(c, { capture: ${old} })).concat(window.__TAURI_INTERNALS__.invoke("picked", { capture: ${old}, pick: { action: "copy", x: 0, y: 0, width: 9, height: 9 } }))).then(() => 1)`);
+    await sleep(200);
+    if (pg && shutters().length === screens && (await number(pg.t)) > old) kept++;
     if (shutters()[0]) post(shutters()[0], KEY, ESC);
     await gone();
     await sleep(200);
   }
-  check("a capture straight after another keeps its shutter", kept === 6, `${kept} of 6`);
+  check("a capture straight after another is its own, whatever the first still says", kept === 6, `${kept} of 6`);
 
   // A page whose picture won't decode: it says so, and Esc still closes it.
-  const all = (await targets()).filter((t) => t.url.includes("picker.html"));
+  const all = (await basePages()).map((x) => x.t);
   for (const t of all) await ev(t, `window.__real = window.createImageBitmap; window.createImageBitmap = () => Promise.reject(new Error("test"));`);
   s = await capture();
   post(s[0], KEY, 0x46);
   check("no picture: the page takes over with its message", await waitFor(async () => !shutters().length && pagesUp().length === screens && (await basePages()).every((x) => x.hint.startsWith("Couldn't open")), 6000));
   await ev(all[0], `void dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape" }))`);
   check("no picture: Esc closes it", await gone());
+  // The same with Esc typed before the page takes over.
+  s = await capture();
+  post(s[0], KEY, 0x46); post(s[0], KEY, ESC);
+  check("no picture: Esc typed early closes it too", await gone());
+
+  // A picture that's still decoding when its capture is closed must not turn up in the next one.
+  for (const t of all) await ev(t, `window.__late = []; window.createImageBitmap = async (d) => { const b = await window.__real.call(window, d); await new Promise((r) => window.__late.push(r)); window.__done = (window.__done ?? 0) + 1; return b; }; 1`);
+  s = await capture();
+  await waitFor(async () => (await Promise.all(all.map((t) => ev(t, "window.__late.length")))).every((x) => x === 1));
+  post(s[0], KEY, ESC); await gone();
   for (const t of all) await ev(t, "window.createImageBitmap = window.__real; 1");
+  s = await capture();
+  await waitFor(async () => (await basePages()).every((x) => x.ready));
+  const drew = `(() => { window.__draws = 0; const p = CanvasRenderingContext2D.prototype, d = p.drawImage; p.drawImage = function (...a) { if (this.canvas.id === "c") window.__draws++; return d.apply(this, a); }; window.__late.forEach((f) => f()); return new Promise((r) => setTimeout(() => { p.drawImage = d; r(window.__done === 1 ? window.__draws : -1); }, 200)); })()`;
+  const draws = await Promise.all(all.map((t) => ev(t, drew)));
+  check("a late picture from a closed capture is dropped", draws.every((x) => x === 0), draws.join());
+  await close();
 
   // All the way: drag, Enter, a file and the clipboard.
   s = await capture();
@@ -308,13 +329,25 @@ async function test() {
   ps(`$o = Import-Clixml '${old}'; if ($o.Count) { $d = New-Object Windows.Forms.DataObject; foreach ($f in $o.Keys) { $d.SetData($f, [string]$o[$f]) }; [Windows.Forms.Clipboard]::SetDataObject($d, $true) }`);
 
   // One page crashed: the others carry on, and its screen isn't left covered.
-  const dead = (await basePages())[0];
+  s = await capture();
+  drag(s[0], 300, 300, 600, 500);
+  const { t: page, label: well } = await taken();
+  await close();
+  const dead = (await basePages()).find((x) => x.label !== well);
   const ws = new WebSocket(dead.t.webSocketDebuggerUrl); await new Promise((r) => { ws.onopen = r; }); ws.send(JSON.stringify({ id: 1, method: "Page.crash" })); await sleep(1500); ws.close();
-  await quiet(); run("capture");
-  await waitFor(() => shutters().length === screens);
-  // (Which screen the dead page belonged to isn't known: drag on one, and if that one is dead the watchdog has to help.)
-  drag(shutters()[0], 300, 300, 600, 500);
-  check("a crashed page: no screen stays covered", await waitFor(() => !shutters().length, 7000));
+  check("(one page is really gone)", !(await basePages()).some((x) => x.label === dead.label));
+  s = await capture();
+  drag(s[0], 300, 300, 600, 500);
+  // (Only the healthy page is asked: the dead one never answers.)
+  p = await waitFor(async () => { const x = await ev(page, STATE); return x.bar && x; }, 3000);
+  check("a crashed page: the one picked on carries on", p?.label === well && p.size === "300 × 200", p?.size);
+  check("a crashed page: its screen doesn't stay covered", await waitFor(() => !shutters().length, 7000));
+  await close();
+  s = await capture();
+  drag(s[0], 300, 300, 600, 500);
+  p = await taken();
+  check("a crashed page: the next capture has them all back", p?.size === "300 × 200" && (await waitFor(async () => (await basePages()).length === screens && pagesUp().length === screens)), p?.size);
+  await close();
   await stopApp();
 
   // Off, the page shows by itself as before.
@@ -339,7 +372,7 @@ async function measure() {
   const page = lines.find((l) => l.includes("picker shown after"));
   if (process.env.TRACE) console.log(lines.filter((l) => l.includes("] TR ")||l.includes("shown after")).map((l) => l.split("INFO] ")[1]).join("\n") + "\n");
   await close();
-  return { here: sh.find((x) => x.here)?.ms, last: sh.length ? Math.max(...sh.map((x) => x.ms)) : undefined, page: page && ms(page.split("shown after")[1]) };
+  return { here: sh.find((x) => x.here)?.ms, last: sh.length === screens ? Math.max(...sh.map((x) => x.ms)) : undefined, page: page && ms(page.split("shown after")[1]) };
 }
 async function bench(cold) {
   const runs = Number(n ?? (cold ? 4 : 12)), all = { on: [], off: [] };
