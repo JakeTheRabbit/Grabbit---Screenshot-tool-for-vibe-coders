@@ -11,7 +11,7 @@ import { icon, type Icon } from "../ui/icons";
 import { onThemeChange } from "../ui/theme";
 
 type Win = { id: number; title: string; app: string; x: number; y: number; width: number; height: number };
-type Info = { frame: number; x: number; y: number; width: number; height: number; mode: "Pick" | "Screen" | "Record"; windows: Win[]; last_rect: [number, number, number, number] | null; os: string };
+type Info = { capture: number; frame: number; x: number; y: number; width: number; height: number; mode: "Pick" | "Screen" | "Record"; windows: Win[]; last_rect: [number, number, number, number] | null; os: string };
 type R = { x: number; y: number; w: number; h: number };
 type Preset = { name: string; ratio: number | null; size?: [number, number] };
 
@@ -92,7 +92,8 @@ async function start(given?: { info: Info; buf: ArrayBuffer }) {
   document.body.classList.add("ready");
   // After the next paint. macOS doesn't paint a hidden window, so a timer stands in (picker_shown ignores repeats).
   let told = false;
-  const tell = () => { if (!told) { told = true; void invoke("picker_shown"); } };
+  const { capture } = info;
+  const tell = () => { if (!told) { told = true; void invoke("picker_shown", { capture }); } };
   requestAnimationFrame(tell);
   setTimeout(tell, 80);
 }
@@ -400,6 +401,8 @@ function select(r: R | null, win: number[] | null = null) {
 
 /** Input before the new frame is drawn belongs to nothing (the window is still hidden then). */
 const live = () => document.body.classList.contains("ready") && !!img;
+/** The picture never came: only the message shows, and the ways out still have to work. */
+const failed = () => document.body.classList.contains("ready") && !img;
 
 canvas.addEventListener("pointermove", (e) => {
   if (!live()) return;
@@ -443,6 +446,7 @@ function cursorFor(x: number, y: number) {
 }
 
 canvas.addEventListener("pointerdown", (e) => {
+  if (failed() && e.button === 2) { void invoke("picker_cancel"); return; }
   if (!live()) return;
   if (e.button === 2) { if (sel) select(null); else void invoke("picker_cancel"); return; }
   if (e.button !== 0) return;
@@ -513,6 +517,7 @@ function quickAction(e: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean;
 // ---- keys ----
 
 addEventListener("keydown", (e) => {
+  if (failed() && e.key === "Escape") { void invoke("picker_cancel"); return; }
   if (!live()) return;
   const mod = e.ctrlKey || e.metaKey;
   const key = e.key.toLowerCase();
@@ -595,7 +600,7 @@ function open(frame: number, given?: { info: Info; buf: ArrayBuffer }) {
   reset();
   frameIdx = frame;
   if (given) shared = given.buf;
-  start(given).catch((err) => { document.body.classList.add("ready"); hint.hidden = false; hint.textContent = "Couldn't open the picker: " + err; void invoke("picker_shown"); });
+  start(given).catch((err) => { document.body.classList.add("ready"); hint.hidden = false; hint.textContent = "Couldn't open the picker: " + err + " · Esc closes it"; void invoke("picker_shown", { capture: info?.capture }); });
 }
 // Windows are made when a capture starts, so a new one may load after its "open" was sent: once listening, it asks.
 void me.listen<number>("open", (e) => open(e.payload)).then(() => invoke<number | null>("picker_pending")).then((f) => { if (f != null) open(f); });
@@ -605,9 +610,18 @@ webview?.addEventListener("sharedbufferreceived", (e: { additionalData: Info; ge
 // Positions are in physical pixels from the screen's corner.
 type Mods = { ctrl: boolean; shift: boolean; alt: boolean };
 type Key = Mods & { key: string; code: string };
-type Handoff = { mouse: [number, number] | null; rect: R | null; window: number | null; mods: Mods; keys: Key[] };
+type Handoff = { capture: number; mouse: [number, number] | null; rect: R | null; window: number | null; mods: Mods; keys: Key[] };
 const typed = (e: Key) => dispatchEvent(new KeyboardEvent("keydown", { key: e.key, code: e.code, ctrlKey: e.ctrl, shiftKey: e.shift, altKey: e.alt, cancelable: true }));
 void me.listen<Handoff>("handoff", ({ payload: h }) => {
+  if (h.capture !== info?.capture) return;
+  if (live()) carryOn(h);
+  // Once this is painted the window can cover the native one. (A hidden window may not paint, so a timer stands in.)
+  let told = false;
+  const tell = () => { if (!told) { told = true; void invoke("picker_takeover", { capture: h.capture }); } };
+  requestAnimationFrame(() => requestAnimationFrame(tell));
+  setTimeout(tell, 80);
+});
+function carryOn(h: Handoff) {
   if (h.mouse) { mouse = { x: h.mouse[0] / k, y: h.mouse[1] / k }; hoverWin = winAt(mouse.x, mouse.y); }
   if (h.window != null && h.mods.ctrl) pickWindow(h.window);
   else if (h.rect) {
@@ -615,12 +629,7 @@ void me.listen<Handoff>("handoff", ({ payload: h }) => {
     quickAction({ ctrlKey: h.mods.ctrl, metaKey: false, shiftKey: h.mods.shift, altKey: h.mods.alt });
   } else draw();
   h.keys.forEach(typed);
-  // Once this is painted the window can cover the native one. (A hidden window may not paint, so a timer stands in.)
-  let told = false;
-  const tell = () => { if (!told) { told = true; void invoke("picker_takeover"); } };
-  requestAnimationFrame(() => requestAnimationFrame(tell));
-  setTimeout(tell, 80);
-});
+}
 void me.listen<Key>("handoff-key", (e) => typed(e.payload));
 function tellAccent() {
   // A canvas gives any CSS colour back as #rrggbb.

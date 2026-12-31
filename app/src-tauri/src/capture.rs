@@ -69,7 +69,7 @@ pub fn freeze_shown(shutter: Option<u64>) -> Result<Vec<Frame>> {
     }
     // GDI would see the shutter's windows.
     #[cfg(windows)]
-    if shutter.is_some() { crate::shutter::hide_all(); std::thread::sleep(std::time::Duration::from_millis(50)); }
+    if shutter.is_some() { anyhow::ensure!(crate::shutter::hide_all_wait(), "the graphics driver isn't answering"); }
     stage("capturing with GDI");
     // xcap's Monitor can't cross threads, so each thread looks its monitor up again.
     std::thread::scope(|sc| {
@@ -89,9 +89,11 @@ pub fn release() {
 }
 
 /// Makes fast capture ready ahead of the first capture (the GPU devices take ~150 ms).
-pub fn prepare() {
+pub fn prepare(shutter: bool) {
+    #[cfg(not(windows))]
+    let _ = shutter;
     #[cfg(windows)]
-    dxgi::prepare();
+    dxgi::prepare(shutter);
 }
 
 /// Windows: the screens straight from the GPU (DXGI desktop duplication), about 5× faster than GDI. The GPU device
@@ -135,10 +137,10 @@ mod dxgi {
     /// Lets go of the GPU devices (the graphics driver holds ~130 MB for them); the next capture makes them again.
     pub fn release() { if let Ok(mut c) = GPUS.try_lock() { c.clear(); } }
 
-    pub fn prepare() {
+    pub fn prepare(shutter: bool) {
         let Ok(mut cache) = GPUS.try_lock() else { return };
         if cache.is_empty() { *cache = gpus().unwrap_or_default(); }
-        if crate::shutter::available() { for g in cache.iter() { for o in &g.outputs { if let Some((r, scale)) = place(o) { crate::shutter::make(&g.dev, r, scale); } } } }
+        if shutter && crate::shutter::available() { for g in cache.iter() { for o in &g.outputs { if let Some((r, scale)) = place(o) { crate::shutter::make(&g.dev, r, scale); } } } }
     }
 
     /// Where an output is on the desktop, and its scale.
@@ -178,6 +180,8 @@ mod dxgi {
                 Err(e) => {
                     log::warn!("fast capture of the screen at {at:?} failed ({e:#}); using GDI for it");
                     if !e.to_string().contains("no desktop frame") { cache.clear(); }
+                    // The shutter may be showing already, and GDI would capture it. (The pages show themselves then.)
+                    if shutter.is_some() { anyhow::ensure!(crate::shutter::hide_all_wait(), "the graphics driver isn't answering"); }
                     let (x, y) = at.context("screen gone")?;
                     let m = xcap::Monitor::all()?.into_iter().find(|m| m.x().ok() == Some(x) && m.y().ok() == Some(y)).context("screen gone")?;
                     frames.push(Frame { x, y, scale: m.scale_factor().unwrap_or(1.0), image: m.capture_image()? });

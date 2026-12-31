@@ -32,6 +32,7 @@ const { symbols: u } = dlopen("user32.dll", {
   GetLastInputInfo: { args: [T.ptr], returns: T.i32 },
   GetDC: { args: [T.u64], returns: T.u64 },
   ReleaseDC: { args: [T.u64, T.u64], returns: T.i32 },
+  GetSystemMetrics: { args: [T.i32], returns: T.i32 },
   keybd_event: { args: [T.u8, T.u8, T.u32, T.u64], returns: T.void },
 });
 const { symbols: gdi } = dlopen("gdi32.dll", { GetPixel: { args: [T.u64, T.i32, T.i32], returns: T.u32 } });
@@ -93,6 +94,9 @@ const STATE = `(() => { const q = (i) => document.getElementById(i); return { la
 /** Pages still loading are left out. */
 async function pages() { return (await Promise.all((await targets()).filter((t) => t.url.includes("picker.html")).map((t) => ev(t, STATE).then((s) => ({ t, ...s }), () => null)))).filter(Boolean); }
 
+/** Without the pages of a capture over a capture. */
+const basePages = async () => (await pages()).filter((x) => x.label.startsWith("picker-"));
+
 const lp = (x, y) => BigInt(((y & 0xffff) << 16 | (x & 0xffff)) >>> 0);
 const post = (s, m, w = 0, x = 0, y = 0) => u.PostMessageW(s.h, m, BigInt(w), lp(x, y));
 const MOVE = 0x200, DOWN = 0x201, UP = 0x202, RDOWN = 0x204, KEY = 0x100, CTRL = 8, ESC = 0x1b;
@@ -104,15 +108,13 @@ function drag(s, x0, y0, x1, y1, mods = 0) {
 
 let failed = 0;
 const check = (name, ok, extra = "") => { console.log(`${ok ? "PASS" : "FAIL"} ${name}${extra === "" ? "" : `  (${extra})`}`); if (!ok) failed++; };
-let screens = 0;
+const screens = u.GetSystemMetrics(80);   // SM_CMONITORS
 
 /** Starts a capture and waits until every screen has its shutter. */
 async function capture(arg = "capture") {
   await quiet();
   run(arg);
-  const s = await waitFor(() => { const s = shutters(); return s.length && (!screens || s.length === screens) ? s : null; });
-  if (!s) throw new Error("no shutter");
-  if (!screens) { await sleep(400); screens = shutters().length; }
+  if (!(await waitFor(() => shutters().length === screens))) throw new Error(`${shutters().length} shutters for ${screens} screens`);
   return shutters().sort((a, b) => a.x - b.x || a.y - b.y);
 }
 const gone = () => waitFor(() => !shutters().length && !pagesUp().length, 3000);
@@ -145,7 +147,7 @@ async function samePicture(s) {
 async function test() {
   await startApp({ hotkey: "Control+Alt+Shift+F24" });
   let s = await capture();
-  check("a shutter on every screen", s.length > 0, s.map((x) => `${x.w}x${x.h2}@${x.x},${x.y}`).join(" "));
+  check("a shutter on every screen", s.length === screens, s.map((x) => `${x.w}x${x.h2}@${x.x},${x.y}`).join(" "));
   for (const x of s) { const r = await samePicture(x); check(`right picture, right way up, on ${x.w}x${x.h2}`, r.off <= 3 && r.colours > 1, JSON.stringify(r)); }
   check("no picker page on screen yet", pagesUp().length === 0);
   check("a shutter has the keyboard", s.some((x) => x.h === BigInt(u.GetForegroundWindow())));
@@ -187,17 +189,33 @@ async function test() {
 
   s = await capture();
   drag(s[0], 200, 200, 600, 500);
-  post(s[0], KEY, 0x27); post(s[0], KEY, ESC);
-  await waitFor(() => !shutters().length);
-  await sleep(300);
-  check("keys typed during the handover follow it (Esc drops the area)", (await pages()).every((x) => !x.bar && x.ready), JSON.stringify((await pages()).map((x) => x.bar)));
+  post(s[0], KEY, 0x27); post(s[0], KEY, 0x27);
+  p = await taken();
+  check("arrow keys typed during the handover move the area", p?.size === "400 × 300" && Math.abs(p.left - 200 / p.k - 2) < 0.1, p && p.left - 200 / p.k);
   await close();
 
   s = await capture();
-  post(s[0], MOVE, 0, 400, 400); post(s[0], DOWN, 1, 400, 400); post(s[0], UP, 0, 400, 400);
-  p = await taken();
-  check("a click takes a window or the whole screen", !!p?.size, p?.size);
+  drag(s[0], 200, 200, 600, 500);
+  post(s[0], KEY, ESC);
+  await waitFor(() => !shutters().length);
+  await sleep(300);
+  const after = await pages();
+  check("Esc typed during the handover drops the area", after.length === screens && after.every((x) => !x.bar && x.ready), JSON.stringify(after.map((x) => x.bar)));
   await close();
+
+  // Sent the moment the shutter is up, which may be before the windows have been listed.
+  for (let i = 0; i < screens; i++) {
+    s = await capture();
+    const at = [s[i].w >> 1, s[i].h2 >> 1];
+    post(s[i], DOWN, 1, ...at); post(s[i], UP, 0, ...at);
+    p = await taken();
+    const want = p && await ev(p.t, `window.__TAURI_INTERNALS__.invoke("picker_info", { frame: 0 }).then((f) => { const s = ${JSON.stringify({ x: s[i].x, y: s[i].y, w: s[i].w, h: s[i].h2 })}, x = s.x + ${at[0]}, y = s.y + ${at[1]};
+      const w = f.windows.find((w) => x >= w.x && y >= w.y && x < w.x + w.width && y < w.y + w.height);
+      if (!w) return s.w + " × " + s.h;
+      return (Math.min(s.x + s.w, w.x + w.width) - Math.max(s.x, w.x)) + " × " + (Math.min(s.y + s.h, w.y + w.height) - Math.max(s.y, w.y)); })`);
+    check(`a click on screen ${i + 1} takes the window there, or all of it`, !!p && p.size === want, `${p?.size}, want ${want}`);
+    await close();
+  }
 
   s = await capture();
   post(s[0], RDOWN, 2, 300, 300);
@@ -241,9 +259,37 @@ async function test() {
   await close();
 
   // Quick, repeated use leaves nothing on screen.
-  for (let i = 0; i < 6; i++) { run("capture"); await waitFor(() => shutters().length); await sleep(i * 40); const x = shutters()[0]; if (x) post(x, KEY, ESC); await gone(); }
+  let shown = 0;
+  for (let i = 0; i < 6; i++) { run("capture"); const x = await waitFor(() => shutters()[0]); if (x) shown++; await sleep(i * 40); if (x) post(x, KEY, ESC); await gone(); await sleep(200); }
   await sleep(600);
-  check("nothing left after six quick cancels", !shutters().length && !pagesUp().length);
+  check("six quick cancels: each showed, nothing is left", shown === 6 && !shutters().length && !pagesUp().length, shown);
+
+  // Closed right after the page took over, and again at once: the first one's late clean-up must not touch the second.
+  let kept = 0;
+  for (let i = 0; i < 6; i++) {
+    s = await capture();
+    drag(s[0], 300, 300, 600, 500);
+    const pg = await waitFor(async () => pagesUp().length === screens && (await pages()).find((x) => x.bar));
+    if (pg) await ev(pg.t, "window.__TAURI_INTERNALS__.invoke('picker_cancel')");
+    run("capture");
+    await waitFor(() => shutters().length === screens);
+    await sleep(300);
+    if (shutters().length === screens) kept++;
+    if (shutters()[0]) post(shutters()[0], KEY, ESC);
+    await gone();
+    await sleep(200);
+  }
+  check("a capture straight after another keeps its shutter", kept === 6, `${kept} of 6`);
+
+  // A page whose picture won't decode: it says so, and Esc still closes it.
+  const all = (await targets()).filter((t) => t.url.includes("picker.html"));
+  for (const t of all) await ev(t, `window.__real = window.createImageBitmap; window.createImageBitmap = () => Promise.reject(new Error("test"));`);
+  s = await capture();
+  post(s[0], KEY, 0x46);
+  check("no picture: the page takes over with its message", await waitFor(async () => !shutters().length && pagesUp().length === screens && (await basePages()).every((x) => x.hint.startsWith("Couldn't open")), 6000));
+  await ev(all[0], `void dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape" }))`);
+  check("no picture: Esc closes it", await gone());
+  for (const t of all) await ev(t, "window.createImageBitmap = window.__real; 1");
 
   // All the way: drag, Enter, a file and the clipboard.
   s = await capture();
@@ -260,6 +306,15 @@ async function test() {
   const copied = ps("$i = [Windows.Forms.Clipboard]::GetImage(); if ($i) { \"$($i.Width)x$($i.Height)\" }");
   check("the picture is on the clipboard", copied === "60x40", copied);
   ps(`$o = Import-Clixml '${old}'; if ($o.Count) { $d = New-Object Windows.Forms.DataObject; foreach ($f in $o.Keys) { $d.SetData($f, [string]$o[$f]) }; [Windows.Forms.Clipboard]::SetDataObject($d, $true) }`);
+
+  // One page crashed: the others carry on, and its screen isn't left covered.
+  const dead = (await basePages())[0];
+  const ws = new WebSocket(dead.t.webSocketDebuggerUrl); await new Promise((r) => { ws.onopen = r; }); ws.send(JSON.stringify({ id: 1, method: "Page.crash" })); await sleep(1500); ws.close();
+  await quiet(); run("capture");
+  await waitFor(() => shutters().length === screens);
+  // (Which screen the dead page belonged to isn't known: drag on one, and if that one is dead the watchdog has to help.)
+  drag(shutters()[0], 300, 300, 600, 500);
+  check("a crashed page: no screen stays covered", await waitFor(() => !shutters().length, 7000));
   await stopApp();
 
   // Off, the page shows by itself as before.
@@ -294,7 +349,7 @@ async function bench(cold) {
     for (let i = 0; i < (cold ? 1 : Math.ceil(runs / 2)); i++) all[mode].push(await measure());
     await stopApp();
   }
-  const col = (m, k) => stats(all[m].map((x) => x[k]).filter((x) => x != null));
+  const col = (m, k) => { const v = all[m].map((x) => x[k]).filter((x) => x != null), miss = all[m].length - v.length; return stats(v) + (miss ? `  MISSING ${miss}` : ""); };
   console.log(`${cold ? "first capture after a start" : "pages kept ready"}
   before (page drawn)                 ${col("off", "page")}
   after  (screen under the mouse up)  ${col("on", "here")}

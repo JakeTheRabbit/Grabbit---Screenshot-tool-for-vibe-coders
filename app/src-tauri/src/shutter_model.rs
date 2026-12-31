@@ -36,22 +36,25 @@ pub struct Model {
     pub size: (i32, i32),
     pub origin: (i32, i32),
     pub scale: f32,
-    pub windows: Vec<WinInfo>,
+    /// None until the windows have been listed.
+    pub windows: Option<Vec<WinInfo>>,
     pub mouse: Option<(i32, i32)>,
     pub sel: Option<Rect>,
     drag: Option<Drag>,
+    /// A click made before the windows were listed: what it hit is only known then.
+    click: Option<(i32, i32, Mods)>,
     /// Handed over: the picture stays as it is until the page's window covers it, and keys go straight to the page.
     pub done: bool,
 }
 
 impl Model {
     pub fn new(origin: (i32, i32), size: (i32, i32), scale: f32) -> Self {
-        Model { size, origin, scale, windows: Vec::new(), mouse: None, sel: None, drag: None, done: false }
+        Model { size, origin, scale, windows: None, mouse: None, sel: None, drag: None, click: None, done: false }
     }
 
     fn win_at(&self, (x, y): (i32, i32)) -> Option<&WinInfo> {
         let (gx, gy) = (self.origin.0 + x, self.origin.1 + y);
-        self.windows.iter().find(|w| gx >= w.x && gy >= w.y && gx < w.x + w.width as i32 && gy < w.y + w.height as i32)
+        self.windows.iter().flatten().find(|w| gx >= w.x && gy >= w.y && gx < w.x + w.width as i32 && gy < w.y + w.height as i32)
     }
 
     /// The part of a window that's on this screen.
@@ -71,8 +74,13 @@ impl Model {
     pub fn loupe(&self) -> bool { self.mouse.is_some() && !self.done }
     pub fn dragging(&self) -> bool { self.drag.is_some() }
 
+    pub fn list(&mut self, windows: Vec<WinInfo>) -> Out {
+        self.windows = Some(windows);
+        match self.click.take() { Some((x, y, mods)) if !self.done => self.clicked(x, y, mods), _ => Out::Redraw }
+    }
+
     pub fn moved(&mut self, x: i32, y: i32) -> Out {
-        if self.done { return Out::Nothing; }
+        if self.done || self.click.is_some() { return Out::Nothing; }
         self.mouse = Some((x, y));
         if let Some(d) = &mut self.drag {
             let (dx, dy) = (x - d.x0, y - d.y0);
@@ -89,7 +97,7 @@ impl Model {
     }
 
     pub fn down(&mut self, x: i32, y: i32) -> Out {
-        if self.done { return Out::Nothing; }
+        if self.done || self.click.is_some() { return Out::Nothing; }
         self.mouse = Some((x, y));
         self.sel = None;
         self.drag = Some(Drag { x0: x, y0: y, moved: false });
@@ -99,14 +107,21 @@ impl Model {
     pub fn up(&mut self, x: i32, y: i32, mods: Mods) -> Out {
         if self.done || self.drag.is_none() { return Out::Nothing; }
         self.moved(x, y);
-        let moved = self.drag.take().is_some_and(|d| d.moved);
-        let mut window = None;
-        if !moved {
-            // A click: the window there, or the whole screen when there's none.
-            let hit = self.win_at((x, y)).map(|w| (w.id, self.local(w)));
-            window = hit.map(|h| h.0);
-            self.sel = Some(hit.map(|h| h.1).unwrap_or(Rect { x: 0, y: 0, w: self.size.0, h: self.size.1 }));
+        if !self.drag.take().is_some_and(|d| d.moved) {
+            if self.windows.is_none() { self.click = Some((x, y, mods)); return Out::Redraw; }
+            return self.clicked(x, y, mods);
         }
+        self.chosen(None, mods)
+    }
+
+    /// A click takes the window there, or the whole screen when there's none.
+    fn clicked(&mut self, x: i32, y: i32, mods: Mods) -> Out {
+        let hit = self.win_at((x, y)).map(|w| (w.id, self.local(w)));
+        self.sel = Some(hit.map(|h| h.1).unwrap_or(Rect { x: 0, y: 0, w: self.size.0, h: self.size.1 }));
+        self.chosen(hit.map(|h| h.0), mods)
+    }
+
+    fn chosen(&mut self, window: Option<u32>, mods: Mods) -> Out {
         // Too small to mean anything: back to choosing.
         let least = 3.0 * self.scale;
         if self.sel.is_none_or(|r| (r.w as f32) < least || (r.h as f32) < least) { self.sel = None; return Out::Redraw; }
@@ -136,14 +151,14 @@ impl Model {
         let Some(k) = dom_key(vk, mods) else { return Out::Nothing };
         if self.done { return Out::Key(k); }
         // Digits and arrows only mean something once there's a selection, and then the page has the keyboard.
-        if self.drag.is_some() || !(k.code.starts_with("Key") || k.code == "Enter") { return Out::Nothing; }
+        if self.drag.is_some() || self.click.is_some() || !(k.code.starts_with("Key") || k.code == "Enter") { return Out::Nothing; }
         self.finish(Handoff { mouse: self.mouse, mods, keys: vec![k], ..Default::default() })
     }
 
     /// Hand over as things stand (the shutter can't carry on, or the capture key was pressed again).
     pub fn give_up(&mut self) -> Out {
         if self.done { return Out::Nothing; }
-        self.drag = None; self.sel = None;
+        self.drag = None; self.sel = None; self.click = None;
         self.finish(Handoff { mouse: self.mouse, ..Default::default() })
     }
 
@@ -198,7 +213,7 @@ mod tests {
     /// A 1000×800 screen left of the main one, with a small window over a bigger one.
     fn model() -> Model {
         let mut m = Model::new((-1000, 0), (1000, 800), 1.0);
-        m.windows = vec![win(1, -900, 100, 200, 200), win(2, -950, 50, 1200, 500)];
+        m.list(vec![win(1, -900, 100, 200, 200), win(2, -950, 50, 1200, 500)]);
         m
     }
     fn handed(o: Out) -> Handoff { match o { Out::Handoff(h) => h, o => panic!("not handed over: {o:?}") } }
@@ -211,6 +226,30 @@ mod tests {
         assert_eq!(m.lit(), Some(Rect { x: 300, y: 350, w: 200, h: 50 }));
         let h = handed(m.up(300, 350, Mods { shift: true, ..NONE }));
         assert_eq!((h.rect, h.window, h.mods.shift, h.mouse), (Some(Rect { x: 300, y: 350, w: 200, h: 50 }), None, true, Some((300, 350))));
+    }
+
+    #[test]
+    fn a_click_before_the_windows_are_listed_waits_for_them() {
+        let windows = model().windows.unwrap();
+        let mut m = Model::new((-1000, 0), (1000, 800), 1.0);
+        m.down(150, 150);
+        assert_eq!(m.up(150, 150, Mods { shift: true, ..NONE }), Out::Redraw);
+        // Nothing else counts meanwhile, except giving up.
+        m.moved(700, 700);
+        m.down(700, 700);
+        let h = handed(m.list(windows));
+        assert_eq!((h.window, h.rect, h.mods.shift), (Some(1), Some(Rect { x: 100, y: 100, w: 200, h: 200 }), true));
+        let mut m = Model::new((0, 0), (1000, 800), 1.0);
+        m.down(5, 5);
+        m.up(5, 5, NONE);
+        assert_eq!(m.key(0x1B, NONE), Out::Cancel);
+    }
+
+    #[test]
+    fn a_drag_does_not_wait_for_the_windows() {
+        let mut m = Model::new((0, 0), (1000, 800), 1.0);
+        m.down(10, 10);
+        assert_eq!(handed(m.up(110, 60, NONE)).rect, Some(Rect { x: 10, y: 10, w: 100, h: 50 }));
     }
 
     #[test]
@@ -251,6 +290,7 @@ mod tests {
     #[test]
     fn small_moves_count_as_a_click_at_any_scale() {
         let mut m = Model::new((0, 0), (3840, 2160), 2.0);
+        m.list(vec![]);
         m.down(100, 100);
         assert_eq!(handed(m.up(103, 103, NONE)).rect, Some(Rect { x: 0, y: 0, w: 3840, h: 2160 }));
     }
