@@ -319,7 +319,7 @@ async function test() {
   if (second) await tell((await overs())[0].t, "picker_cancel", {});
   await sleep(300);
   const kept3 = (await basePages()).map((x) => x.hint);
-  check("held with a second picker up: that one records, the first doesn't", second && recs.length === screens && recs.every((h) => h.startsWith("Drag the area to record")) && !kept3.some((h) => / record/.test(h)), `${recs[0]} / ${kept3[0]}`);
+  check("held with a second picker up: that one records, the first doesn't", second && kept3.length === screens && recs.length === screens && recs.every((h) => h.startsWith("Drag the area to record")) && !kept3.some((h) => / record/.test(h)), `${recs[0]} / ${kept3[0]}`);
   await close();
 
   // Quick, repeated use leaves nothing on screen.
