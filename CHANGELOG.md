@@ -6,6 +6,10 @@ Installers for every version are on the [Releases](https://github.com/JakeTheRab
 
 ## [Unreleased]
 
+### Changed
+
+- **The frozen screen shows sooner on Windows.** Grabbit now draws it straight from the graphics card, starting with the screen under the mouse, and you can point, drag or click while the wheel gets ready behind it. Settings → General → "Show the frozen screen straight away" turns it off.
+
 ## [2.0.22] - 2026-12-25
 
 ### Added
